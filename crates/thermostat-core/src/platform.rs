@@ -95,6 +95,8 @@ pub struct DeviceStatus {
     pub heating_reason: &'static str,
     /// Seconds the heater must still run (minimum on time), while held on.
     pub hold_remaining_s: Option<u64>,
+    /// Every relay switched off by hand until the next restart.
+    pub output_disabled: bool,
     /// Deepest main-stack use since boot and the stack size, in bytes (0 = unknown).
     pub stack_used: u32,
     pub stack_size: u32,
@@ -147,6 +149,12 @@ pub trait Platform: Ota {
     /// Boost a zone (heat for [`BOOST_MS`] whatever the sensors say), or with
     /// `on` false cancel its boost. Returns false for a zone the board lacks.
     fn boost(&mut self, _zone: usize, _on: bool) -> bool {
+        false
+    }
+    /// Switch every relay off by hand (`true`) or hand control back to the
+    /// thermostat (`false`). Not stored: a restart clears it. Returns false
+    /// if the board cannot do this.
+    fn set_output_disabled(&mut self, _disabled: bool) -> bool {
         false
     }
     /// One sensor's schedule (a copy), if it has one. The device keeps the

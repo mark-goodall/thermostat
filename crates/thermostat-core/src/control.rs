@@ -136,6 +136,8 @@ pub enum Reason {
     Releasing,
     /// Boosted: heating on for a while whatever the sensors say.
     Boost,
+    /// The output is switched off by hand (see [`Controller::set_output_disabled`]).
+    OutputDisabled,
 }
 
 /// The rest of the heater group, as seen by this zone (see `zones`).
@@ -215,6 +217,16 @@ impl Thermostat {
     /// Whether the heat output is on.
     pub fn heating(&self) -> bool {
         self.heating
+    }
+
+    /// Output switched off by hand: off at once, ignoring the minimum on time,
+    /// no longer requesting heat from the group, and any boost cancelled.
+    fn force_off(&mut self) {
+        self.heating = false;
+        self.releasing = None;
+        self.hold_until_ms = None;
+        self.boost_until_ms = None;
+        self.reason = Reason::OutputDisabled;
     }
 
     /// Whether this zone tells the group it keeps the heater on: true while
@@ -365,6 +377,8 @@ pub struct Controller {
     /// When this board last started the heater (monotonic ms).
     heater_on_since_ms: Option<u64>,
     started_heater: bool,
+    /// Every relay held off by hand. Not stored: a restart clears it.
+    output_disabled: bool,
 }
 
 impl Controller {
@@ -375,7 +389,20 @@ impl Controller {
             count,
             heater_on_since_ms: None,
             started_heater: false,
+            output_disabled: false,
         }
+    }
+
+    /// Switch every relay off by hand (`true`), or hand control back to the
+    /// thermostat (`false`), from the next [`update`](Self::update). While
+    /// disabled the relays are off at once, without waiting out the minimum on
+    /// time, and the board stops requesting heat from its heater group.
+    pub fn set_output_disabled(&mut self, disabled: bool) {
+        self.output_disabled = disabled;
+    }
+
+    pub fn output_disabled(&self) -> bool {
+        self.output_disabled
     }
 
     pub fn zones(&self) -> &[Thermostat] {
@@ -413,6 +440,12 @@ impl Controller {
         now_ms: u64,
     ) -> [bool; MAX_ZONES] {
         let mut out = [false; MAX_ZONES];
+        if self.output_disabled {
+            for zone in self.zones_mut() {
+                zone.force_off();
+            }
+            return out;
+        }
         for (i, relay) in out.iter_mut().enumerate().take(self.count) {
             let mut mine = Readings::new();
             for r in readings.iter().filter(|r| r.zone as usize == i) {
@@ -455,6 +488,7 @@ impl Reason {
             Reason::MinOnTime => "keeping the heater on for its minimum on time",
             Reason::Releasing => "checking that another zone keeps the heater on",
             Reason::Boost => "boost",
+            Reason::OutputDisabled => "output disabled until restart",
         }
     }
 }
@@ -960,6 +994,55 @@ mod tests {
         let r = c.zones()[0].release_pending().unwrap();
         c.zones_mut()[0].released(r, true);
         assert!(!c.heating());
+    }
+
+    #[test]
+    fn output_disabled_switches_everything_off_at_once() {
+        let min = 120_000;
+        let mut c = Controller::new(2);
+        assert_eq!(c.update(&two(1900, 1900), 10, min, ALONE, 0), [true, true]);
+        c.zones_mut()[1].boost(0, 3_600_000);
+        // Both zones still cold and inside the minimum on time: off anyway.
+        c.set_output_disabled(true);
+        assert!(c.output_disabled());
+        assert_eq!(
+            c.update(&two(1900, 1900), 10, min, ALONE, 10_000),
+            [false, false]
+        );
+        assert!(!c.heating() && !c.requesting());
+        for z in c.zones() {
+            assert_eq!(z.reason, Reason::OutputDisabled);
+            assert_eq!(z.hold_remaining_ms(10_000), None);
+            assert_eq!(z.boost_remaining_ms(10_000), None, "boost cancelled");
+        }
+        // Stays off while disabled, whatever the sensors say.
+        assert_eq!(
+            c.update(&two(1500, 1500), 10, min, ALONE, 20_000),
+            [false, false]
+        );
+        // Re-enabled: normal control from the next update, heat at once.
+        c.set_output_disabled(false);
+        assert_eq!(
+            c.update(&two(1900, 2100), 10, min, ALONE, 30_000),
+            [true, false]
+        );
+        assert_eq!(c.zones()[0].reason, Reason::BelowBand);
+    }
+
+    #[test]
+    fn output_disabled_leaves_a_heater_group_without_releasing() {
+        let mut c = Controller::new(1);
+        let busy = GroupState {
+            others_heating: true,
+            heater_on_since_ms: Some(0),
+        };
+        assert_eq!(c.update(&room(1800), 10, 60_000, busy, 0), [true, false]);
+        assert!(c.requesting());
+        c.set_output_disabled(true);
+        assert_eq!(c.update(&room(1800), 10, 60_000, busy, 1_000), [false, false]);
+        // No request and no pending release: the group just sees us leave.
+        assert!(!c.requesting());
+        assert!(c.zones()[0].release_pending().is_none());
     }
 
     #[test]

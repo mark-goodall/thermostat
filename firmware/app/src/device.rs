@@ -255,6 +255,7 @@ impl Platform for Handle {
                 heat_request: d.heating.requesting(),
                 heating_reason: lead.reason,
                 hold_remaining_s: zones.iter().filter_map(|z| z.hold_remaining_s).max(),
+                output_disabled: d.heating.output_disabled(),
                 zones: zones.clone(),
                 stack_used: crate::stack::peak_used() as u32,
                 stack_size: crate::stack::size() as u32,
@@ -287,6 +288,21 @@ impl Platform for Handle {
             crate::heating::RECHECK.signal(());
         }
         ok
+    }
+
+    fn set_output_disabled(&mut self, disabled: bool) -> bool {
+        self.with(|d| {
+            if d.heating.output_disabled() != disabled {
+                log::info!(
+                    "output {} by hand",
+                    if disabled { "disabled (until restart)" } else { "enabled" }
+                );
+            }
+            d.heating.set_output_disabled(disabled);
+        });
+        // Act on it now rather than at the next 5 s tick.
+        crate::heating::RECHECK.signal(());
+        true
     }
 
     fn schedule(&mut self, addr: &[u8; 6]) -> Option<Schedule> {

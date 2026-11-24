@@ -13,6 +13,7 @@
 //! | `GET/POST /schedule?sensor=` | yes | one sensor's weekday/weekend schedule |
 //! | `GET/POST /api/schedule?sensor=` | yes | the same as JSON / form         |
 //! | `POST /boost`, `/api/boost` | yes | `zone=N` (`on=0` cancels): heat for an hour |
+//! | `POST /output`, `/api/output` | yes | `disabled=1`: every relay off until restart; `disabled=0` re-enables |
 //! | `GET  /api/status` | –     | JSON status                               |
 //! | `GET  /ble`        | yes   | nearby BLE advertisers (auto-refreshing)  |
 //! | `GET  /api/zone`   | –     | this zone and its heater group (JSON)     |
@@ -142,8 +143,8 @@ pub async fn handle<S: Read + Write, P: Platform>(
                     }
                     write!(
                         w,
-                        "],\"sensors_used\":{},\"heating\":{},\"heating_reason\":\"{}\",\"min_on_min\":{}",
-                        st.readings.len(), st.heating, st.heating_reason, s.min_on_min
+                        "],\"sensors_used\":{},\"heating\":{},\"heating_reason\":\"{}\",\"min_on_min\":{},\"output_disabled\":{}",
+                        st.readings.len(), st.heating, st.heating_reason, s.min_on_min, st.output_disabled
                     )?;
                     write!(
                         w,
@@ -235,7 +236,12 @@ pub async fn handle<S: Read + Write, P: Platform>(
             redirect(sock, page_buf, "/setup", None).await
         }
         (Method::Get, "/login") => {
-            page(sock, page_buf, "Login", false, |w| login_form(w, None)).await
+            let st = p.status();
+            page(sock, page_buf, "Login", false, |w| {
+                login_status(w, &s, &st)?;
+                login_form(w, None)
+            })
+            .await
         }
         (Method::Post, "/login") => {
             let form = read_form(sock, &req, body_prefix, &mut page_buf[..MAX_FORM]).await?;
@@ -245,7 +251,9 @@ pub async fn handle<S: Read + Write, P: Platform>(
                 let token = new_session(p);
                 redirect(sock, page_buf, "/", Some(&token)).await
             } else {
+                let st = p.status();
                 page(sock, page_buf, "Login", false, |w| {
+                    login_status(w, &s, &st)?;
                     login_form(w, Some("Wrong user name or password"))
                 })
                 .await
@@ -391,6 +399,25 @@ pub async fn handle<S: Read + Write, P: Platform>(
                     )
                     .await
                 }
+            }
+        }
+        (Method::Post, "/output" | "/api/output") => {
+            let form = read_form(sock, &req, body_prefix, &mut page_buf[..MAX_FORM]).await?;
+            let disabled = match http::form_value(form, "disabled") {
+                Some("1") => Some(true),
+                Some("0") => Some(false),
+                _ => None,
+            };
+            let ok = disabled.is_some_and(|d| p.set_output_disabled(d));
+            if !req.path.starts_with("/api/") {
+                redirect(sock, page_buf, "/", None).await
+            } else if ok {
+                respond(sock, page_buf, 200, "application/json", &[], |w| {
+                    w.write_str("{\"ok\":true}")
+                })
+                .await
+            } else {
+                error(sock, page_buf, 400, "need disabled=1 or disabled=0").await
             }
         }
         (Method::Post, "/boost" | "/api/boost") => {
@@ -907,12 +934,39 @@ fn status_page(
     write!(
         w,
         "<table><tr><td>Firmware</td><td>{}</td></tr>\
-<tr><td>Uptime</td><td>{} s</td></tr><tr><td>Network</td><td>{}</td></tr>\
-<tr><td>Sensors</td><td>",
+<tr><td>Uptime</td><td>{} s</td></tr><tr><td>Network</td><td>{}</td></tr>",
         Escape(version),
         st.uptime_s,
         Escape(&st.network),
     )?;
+    heating_rows(w, s, st, true)?;
+    status_tail(w, s, st, zone)
+}
+
+/// Read-only heating summary shown above the login form: temperatures,
+/// setpoints and whether each zone is on, with no controls.
+fn login_status(
+    w: &mut BufWriter<'_>,
+    s: &Settings,
+    st: &crate::platform::DeviceStatus,
+) -> core::fmt::Result {
+    w.write_str("<table>")?;
+    heating_rows(w, s, st, false)?;
+    if st.output_disabled {
+        w.write_str("<tr><td>Output</td><td><b>DISABLED</b> <small>(every relay off)</small></td></tr>")?;
+    }
+    w.write_str("</table>")
+}
+
+/// The sensor and zone rows of the status table; `controls` adds the boost buttons.
+fn heating_rows(
+    w: &mut BufWriter<'_>,
+    s: &Settings,
+    st: &crate::platform::DeviceStatus,
+    controls: bool,
+) -> core::fmt::Result {
+    let controls = controls && !st.output_disabled;
+    w.write_str("<tr><td>Sensors</td><td>")?;
     if st.zones.len() > 1 {
         // Several zones: one row each, with its relay state and its sensors.
         w.write_str("</td></tr>")?;
@@ -928,7 +982,9 @@ fn status_page(
             hold_text(w, zs.hold_remaining_s)?;
             boost_text(w, zs.boost_remaining_s)?;
             w.write_str(")</small>")?;
-            boost_button(w, z, zs)?;
+            if controls {
+                boost_button(w, z, zs)?;
+            }
             let mut any = false;
             for t in s.temp_sensors.iter().filter(|t| t.zone as usize == z) {
                 any = true;
@@ -940,7 +996,7 @@ fn status_page(
             }
             w.write_str("</td></tr>")?;
         }
-        return status_tail(w, s, st, zone);
+        return Ok(());
     }
     if s.temp_sensors.is_empty() {
         w.write_str("no sensors selected (see Settings)")?;
@@ -959,12 +1015,13 @@ fn status_page(
     if let Some(zs) = st.zones.first() {
         boost_text(w, zs.boost_remaining_s)?;
         w.write_str(")</small>")?;
-        boost_button(w, 0, zs)?;
+        if controls {
+            boost_button(w, 0, zs)?;
+        }
     } else {
         w.write_str(")</small>")?;
     }
-    w.write_str("</td></tr>")?;
-    status_tail(w, s, st, zone)
+    w.write_str("</td></tr>")
 }
 
 fn boost_text(w: &mut BufWriter<'_>, boost_s: Option<u64>) -> core::fmt::Result {
@@ -1006,8 +1063,12 @@ fn sensor_line(
     t: &crate::settings::TempSensor,
 ) -> core::fmt::Result {
     {
-        sensor_label(w, s, &t.addr)?;
-        w.write_str(" ")?;
+        // The name only: addresses are for the Settings and Bluetooth pages.
+        match s.temp_sensors.iter().position(|o| o.addr == t.addr) {
+            _ if !t.name.is_empty() => write!(w, "<b>{}</b> ", Escape(&t.name))?,
+            Some(i) => write!(w, "<b>Sensor {}</b> ", i + 1)?,
+            None => w.write_str("<b>Sensor</b> ")?,
+        }
         match st.readings.iter().find(|r| r.addr == t.addr) {
             Some(r) => write!(
                 w,
@@ -1034,6 +1095,19 @@ fn status_tail(
     st: &crate::platform::DeviceStatus,
     zone: Option<&ZoneSnapshot>,
 ) -> core::fmt::Result {
+    // Manual switch-off, held in RAM only: a restart re-enables the output.
+    if st.output_disabled {
+        w.write_str(
+            "<tr><td>Output</td><td><b>DISABLED</b> <small>(every relay off until \
+re-enabled or restarted)</small><form method=post action=/output class=b>\
+<button name=disabled value=0>Enable output</button></form></td></tr>",
+        )?;
+    } else {
+        w.write_str(
+            "<tr><td>Output</td><td>enabled<form method=post action=/output class=b>\
+<button name=disabled value=1>Disable output</button></form></td></tr>",
+        )?;
+    }
     if let Some(z) = zone {
         write!(
             w,
@@ -1785,6 +1859,7 @@ mod tests {
         schedules: crate::schedule::Schedules,
         /// (zone, on) per boost request.
         boosts: std::vec::Vec<(usize, bool)>,
+        output_disabled: bool,
         group: crate::zones::Group,
         injected: Option<([u8; 6], i16)>,
     }
@@ -1837,6 +1912,7 @@ mod tests {
                 heat_request: false,
                 heating_reason: "no sensor reading",
                 hold_remaining_s: self.hold,
+                output_disabled: self.output_disabled,
                 unix_time: self.time,
                 time_synced_ago_s: self.time.map(|_| 42),
             }
@@ -1859,6 +1935,10 @@ mod tests {
         fn boost(&mut self, zone: usize, on: bool) -> bool {
             self.boosts.push((zone, on));
             zone < self.zone_count.max(1)
+        }
+        fn set_output_disabled(&mut self, disabled: bool) -> bool {
+            self.output_disabled = disabled;
+            true
         }
         fn schedule(&mut self, addr: &[u8; 6]) -> Option<crate::schedule::Schedule> {
             self.schedules.get(addr).copied()
@@ -2222,7 +2302,8 @@ mod tests {
         let down = html.find("<tr><td>Downstairs</td>").expect("zone row");
         let up = html.find("<tr><td>Up stairs</td>").expect("zone row");
         assert!(down < up);
-        assert!(html[down..up].contains("<code>A1:A1:A1:A1:A1:A1</code> <b>19.0 °C</b>"));
+        assert!(html[down..up].contains("<b>Sensor 1</b> <b>19.0 °C</b>"));
+        assert!(!html.contains("A1:A1:A1"), "no addresses on the status page");
         assert!(html[up..].contains("0 h 10 min to go") && html[up..].contains("22.0 °C"));
         let json = get(&mut p, "/api/status", "").text();
         assert!(
@@ -2402,6 +2483,96 @@ mod tests {
     }
 
     #[test]
+    fn output_disable_toggle_and_api() {
+        use crate::platform::ZoneStatus;
+        let (mut p, cookie) = provisioned();
+        p.zone_status = std::vec![ZoneStatus::default()];
+        let html = get(&mut p, "/", &cookie).text();
+        assert!(
+            html.contains("<button name=disabled value=1>Disable output</button>"),
+            "{html}"
+        );
+        assert!(html.contains(">Boost 1 h</button>"), "{html}");
+        assert_eq!(
+            post(&mut p, "/output", "", b"disabled=1").status,
+            303,
+            "login first"
+        );
+        assert!(!p.output_disabled);
+        let r = post(&mut p, "/output", &cookie, b"disabled=1");
+        assert_eq!(r.status, 303);
+        assert!(p.output_disabled);
+        // While disabled: said so, an enable button, no boost button.
+        let html = get(&mut p, "/", &cookie).text();
+        assert!(
+            html.contains("DISABLED")
+                && html.contains("<button name=disabled value=0>Enable output</button>")
+                && !html.contains("Boost 1 h"),
+            "{html}"
+        );
+        let json = get(&mut p, "/api/status", "").text();
+        assert!(json.contains("\"output_disabled\":true"), "{json}");
+        let api = |p: &mut Fake, body: &str| {
+            send(
+                p,
+                std::format!(
+                    "POST /api/output HTTP/1.1\r\nAuthorization: Basic YWRtaW46c2VjcmV0MTIz\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes(),
+            )
+        };
+        assert_eq!(api(&mut p, "disabled=2").status, 400);
+        assert!(p.output_disabled);
+        let r = api(&mut p, "disabled=0");
+        assert_eq!(r.status, 200);
+        assert!(r.text().contains("{\"ok\":true}"));
+        assert!(!p.output_disabled);
+        let json = get(&mut p, "/api/status", "").text();
+        assert!(json.contains("\"output_disabled\":false"), "{json}");
+    }
+
+    #[test]
+    fn login_page_shows_status_without_controls() {
+        use crate::platform::ZoneStatus;
+        let (mut p, _cookie) = provisioned();
+        p.zone_count = 2;
+        p.zone_status = std::vec![
+            ZoneStatus {
+                heating: true,
+                reason: "a sensor is below its setpoint",
+                hold_remaining_s: None,
+                boost_remaining_s: None,
+            },
+            ZoneStatus {
+                heating: false,
+                reason: "within hysteresis band",
+                hold_remaining_s: None,
+                boost_remaining_s: None,
+            },
+        ];
+        let html = get(&mut p, "/login", "").text();
+        assert!(
+            html.contains("<b>ON</b> <small>(a sensor is below its setpoint)</small>")
+                && html.contains("<b>off</b> <small>(within hysteresis band)</small>")
+                && html.contains("action=/login"),
+            "{html}"
+        );
+        // View only: no buttons other than logging in, no device details.
+        for hidden in ["Boost 1 h", "/output", "Reboot", "Firmware", "Network", "<nav>", "<code>"] {
+            assert!(!html.contains(hidden), "{hidden} in {html}");
+        }
+        p.output_disabled = true;
+        let html = post(&mut p, "/login", "", b"user=admin&password=wrong").text();
+        assert!(
+            html.contains("Wrong user name or password")
+                && html.contains("<b>DISABLED</b>")
+                && !html.contains("Enable output"),
+            "{html}"
+        );
+    }
+
+    #[test]
     fn ble_pages() {
         let (mut p, cookie) = provisioned();
         assert_eq!(get(&mut p, "/ble", "").status, 303, "login required");
@@ -2575,10 +2746,10 @@ mod tests {
                 .text()
                 .contains("name=nm_AABBCCDDEEFF value=\"Landing &lt;1&gt;\"")
         );
+        let html = get(&mut p, "/", &cookie).text();
         assert!(
-            get(&mut p, "/", &cookie)
-                .text()
-                .contains("<b>Landing &lt;1&gt;</b> <code>AA:BB:CC:DD:EE:FF</code>")
+            html.contains("<b>Landing &lt;1&gt;</b> ") && !html.contains("AA:BB:CC"),
+            "{html}"
         );
         let form = std::format!(
             "{base}&sensor=AA%3ABB%3ACC%3ADD%3AEE%3AFF&nm_AABBCCDDEEFF={}",
