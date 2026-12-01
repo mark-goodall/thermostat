@@ -7,7 +7,9 @@
 #
 # Build dependencies (Debian/Ubuntu):
 #   apt-get install -y git build-essential ninja-build python3-venv pkg-config \
-#       libglib2.0-dev libpixman-1-dev libslirp-dev libgcrypt20-dev
+#       libglib2.0-dev libpixman-1-dev libslirp-dev libgcrypt20-dev libfdt-dev
+# With libfdt-dev QEMU links the system libfdt rather than building its bundled
+# dtc, whose -Werror build fails with GCC 15.
 #
 # Usage: tools/qemu/build.sh [PREFIX]   (default: ~/.local/share/esp-qemu/patched)
 set -euo pipefail
