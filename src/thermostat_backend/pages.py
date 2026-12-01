@@ -10,11 +10,15 @@ from nicegui import run, ui
 
 from thermostat_backend.auth import MIN_PASSWORD_LENGTH, ApiKeys, Users
 from thermostat_backend.db import Database
-from thermostat_backend.plots import FIGURE_KWARGS, draw_zone, group_by_zone
+from thermostat_backend.plots import FIGURE_KWARGS, draw_zone, group_by_zone, since
 
 DISPLAY_FORMAT = "%a %d %b %Y %H:%M"
 HOME = "/power-down"  # where a login goes by default
-HISTORY_WINDOW = timedelta(days=7)
+# (heading, how far back, plot every n-th reading) for each section of the history page, top to bottom.
+HISTORY_VIEWS = [
+    ("Last 24 hours", timedelta(days=1), 2),
+    ("Last 7 days", timedelta(days=7), 5),
+]
 
 
 def parse_local(value: str | None) -> datetime | None:
@@ -64,21 +68,25 @@ def setup_pages(app: FastAPI, db: Database, users: Users, api_keys: ApiKeys) -> 
         # Public: no login needed.
         header(current_user())
         with ui.column().classes("w-full max-w-5xl mx-auto p-4 gap-4"):
-            ui.label(f"Last {HISTORY_WINDOW.days} days").classes("text-2xl")
             spinner = ui.spinner(size="lg")
             plots = ui.column().classes("w-full gap-4")
         # Plot after the page has reached the browser, with the query in a thread, so the page appears at once.
         await ui.context.client.connected()
         end = datetime.now().astimezone()
-        start = end - HISTORY_WINDOW
-        zones = await run.io_bound(lambda: group_by_zone(db.zone_readings_since(start)))
+        longest = max(window for _, window, _ in HISTORY_VIEWS)
+        zones = await run.io_bound(lambda: group_by_zone(db.zone_readings_since(end - longest)))
         spinner.delete()
         with plots:
-            if not zones:
-                ui.label("No readings in this period.").classes("text-gray-500")
-            for name, series in zones.items():
-                with ui.matplotlib(**FIGURE_KWARGS).classes("w-full").figure as fig:
-                    draw_zone(fig, name, *series, start, end)
+            for title, window, step in HISTORY_VIEWS:
+                ui.label(title).classes("text-2xl")
+                start = end - window
+                shown = {name: since(series, start) for name, series in zones.items()}
+                shown = {name: series for name, series in shown.items() if series[0]}
+                if not shown:
+                    ui.label("No readings in this period.").classes("text-gray-500")
+                for name, series in shown.items():
+                    with ui.matplotlib(**FIGURE_KWARGS).classes("w-full").figure as fig:
+                        draw_zone(fig, name, *series, start, end, step)
 
     @ui.page("/login", title="Log in")
     def login_page(redirect_to: str = HOME) -> RedirectResponse | None:

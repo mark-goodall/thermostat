@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from matplotlib.figure import Figure
 
 from thermostat_backend.db import Database
-from thermostat_backend.plots import break_gaps, draw_zone, group_by_zone, zone_sort_key
+from thermostat_backend.plots import break_gaps, draw_zone, group_by_zone, since, zone_sort_key
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
@@ -45,29 +45,57 @@ def test_break_gaps_inserts_nan_only_after_long_gaps():
     # Plotted points are 5 minutes apart; up to 10 is joined, more is a gap.
     minutes = [0, 5, 15, 30, 35]
     times = [T0 + timedelta(minutes=m) for m in minutes]
-    out_times, values = break_gaps(times, [1.0, 2.0, 3.0, 4.0, 5.0])
+    out_times, values = break_gaps(times, [1.0, 2.0, 3.0, 4.0, 5.0], interval=timedelta(minutes=5))
     assert out_times == times[:3] + [times[2] + timedelta(minutes=5)] + times[3:]
     assert values[:3] == [1.0, 2.0, 3.0] and math.isnan(values[3]) and values[4:] == [4.0, 5.0]
 
 
-def plotted_temperatures(n: int) -> list[float]:
+def test_break_gaps_threshold_scales_with_interval():
+    # At 2-minute spacing a 5-minute step is a gap (> 4), though at 5-minute spacing it would not be.
+    times = [T0, T0 + timedelta(minutes=2), T0 + timedelta(minutes=7)]
+    out_times, _ = break_gaps(times, [1.0, 2.0, 3.0], interval=timedelta(minutes=2))
+    assert len(out_times) == 4
+
+
+def test_since_keeps_readings_after_start():
+    times = [T0 + timedelta(hours=h) for h in range(5)]
+    series = (times, [0.0, 1.0, 2.0, 3.0, 4.0], [18.0] * 5, [False] * 5)
+    cut = since(series, T0 + timedelta(hours=2))
+    assert cut[0] == times[3:] and cut[1] == [3.0, 4.0] and len(cut[2]) == len(cut[3]) == 2
+    assert since(series, T0 + timedelta(hours=9))[0] == []
+
+
+def plotted_temperatures(n: int, step: int) -> list[float]:
     times = [T0 + timedelta(minutes=i) for i in range(n)]
     fig = Figure()
     end = T0 + timedelta(minutes=n)
-    draw_zone(fig, "Upstairs", times, [float(i) for i in range(n)], [18.0] * n, [False] * n, T0, end)
+    draw_zone(fig, "Upstairs", times, [float(i) for i in range(n)], [18.0] * n, [False] * n, T0, end, step)
     return list(fig.axes[0].lines[0].get_ydata())
 
 
-def test_draw_zone_plots_every_fifth_reading_plus_latest():
-    assert plotted_temperatures(13) == [0.0, 5.0, 10.0, 12.0]
-    assert plotted_temperatures(11) == [0.0, 5.0, 10.0]  # latest already included
-    assert plotted_temperatures(1) == [0.0]
+def test_draw_zone_plots_every_nth_reading_plus_latest():
+    assert plotted_temperatures(13, 5) == [0.0, 5.0, 10.0, 12.0]
+    assert plotted_temperatures(11, 5) == [0.0, 5.0, 10.0]  # latest already included
+    assert plotted_temperatures(1, 5) == [0.0]
+    assert plotted_temperatures(6, 2) == [0.0, 2.0, 4.0, 5.0]
+
+
+def test_draw_zone_day_axis_shows_hours():
+    end = T0 + timedelta(days=1)
+    times = [T0 + timedelta(minutes=i) for i in range(0, 1440, 10)]
+    fig = Figure()
+    n = len(times)
+    draw_zone(fig, "Upstairs", times, [17.0] * n, [18.0] * n, [False] * n, T0, end, 2)
+    fig.canvas.draw()
+    labels = [t.get_text() for t in fig.axes[0].get_xticklabels()]
+    assert "15:00" in labels and any(label.startswith("Wed 02 Dec") for label in labels)
+    assert fig.axes[0].xaxis.get_major_formatter().get_offset() == ""
 
 
 def test_draw_zone_has_output_on_secondary_axis():
     times = [T0 + timedelta(minutes=i) for i in range(12)]
     fig = Figure()
-    draw_zone(fig, "Upstairs", times, [17.0] * 12, [18.0] * 12, [i % 2 == 0 for i in range(12)], T0, times[-1])
+    draw_zone(fig, "Upstairs", times, [17.0] * 12, [18.0] * 12, [i % 2 == 0 for i in range(12)], T0, times[-1], 5)
     ax, ax_out = fig.axes
     assert ax.get_ylabel() == "°C" and ax_out.get_ylabel() == "Output"
     assert ax.get_shared_x_axes().joined(ax, ax_out)

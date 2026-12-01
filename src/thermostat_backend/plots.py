@@ -1,5 +1,6 @@
 """Matplotlib plots of zone history, drawn onto NiceGUI's ui.matplotlib figures."""
 
+import bisect
 import math
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -8,9 +9,7 @@ import matplotlib.dates as mdates
 from matplotlib.figure import Figure
 
 PUBLISH_INTERVAL = timedelta(minutes=1)  # how often the board publishes
-DOWNSAMPLE = 5  # plot every 5th reading, to keep the SVG small
-PLOT_INTERVAL = DOWNSAMPLE * PUBLISH_INTERVAL  # spacing of plotted points
-MAX_GAP = 2 * PLOT_INTERVAL  # plotted points further apart than this are not joined up
+GAP_FACTOR = 2  # plotted points more than this many plot intervals apart are not joined up
 ZONE_ORDER = ["upstairs"]  # zones plotted first, in this order (case-insensitive); the rest follow by name
 
 
@@ -35,14 +34,23 @@ def group_by_zone(
     return {name: zones[name] for name in sorted(zones, key=zone_sort_key)}
 
 
-def break_gaps(times: list[datetime], *series: list[float]) -> tuple[list[datetime], ...]:
-    """Where points are more than MAX_GAP apart, hold the last values for one plot interval and then
-    insert NaN, so lines and shading stop instead of bridging the time the board was offline."""
+def since(
+    series: tuple[list[datetime], list[float], list[float], list[bool]], start: datetime
+) -> tuple[list[datetime], list[float], list[float], list[bool]]:
+    """The part of a zone's series (oldest first) after `start`."""
+    times = series[0]
+    first = bisect.bisect_right(times, start)
+    return tuple(values[first:] for values in series)  # type: ignore[return-value]
+
+
+def break_gaps(times: list[datetime], *series: list[float], interval: timedelta) -> tuple[list[datetime], ...]:
+    """Where points `interval` apart are more than GAP_FACTOR intervals apart, hold the last values for one
+    interval and then insert NaN, so lines and shading stop instead of bridging the time the board was offline."""
     out_times: list[datetime] = []
     out_series: list[list[float]] = [[] for _ in series]
     for i, t in enumerate(times):
-        if i and t - times[i - 1] > MAX_GAP:
-            out_times.append(times[i - 1] + PLOT_INTERVAL)
+        if i and t - times[i - 1] > GAP_FACTOR * interval:
+            out_times.append(times[i - 1] + interval)
             for out in out_series:
                 out.append(math.nan)
         out_times.append(t)
@@ -63,10 +71,11 @@ def draw_zone(
     outputs: list[bool],
     start: datetime,
     end: datetime,
+    step: int,
 ) -> None:
-    """Draw every DOWNSAMPLE-th reading's temperature and setpoint against time on `fig`, with the output
+    """Draw every `step`-th reading's temperature and setpoint against time on `fig`, with the output
     state shaded on a secondary axis. The most recent reading is always included, so the plot reaches it."""
-    keep = list(range(0, len(times), DOWNSAMPLE))
+    keep = list(range(0, len(times), step))
     if times and keep[-1] != len(times) - 1:
         keep.append(len(times) - 1)
     times, temperatures, setpoints, output_levels = break_gaps(
@@ -74,6 +83,7 @@ def draw_zone(
         [temperatures[i] for i in keep],
         [setpoints[i] for i in keep],
         [float(outputs[i]) for i in keep],
+        interval=step * PUBLISH_INTERVAL,
     )
     ax = fig.add_subplot()
 
@@ -93,9 +103,19 @@ def draw_zone(
 
     tz = start.tzinfo
     ax.set_xlim(start, end)
-    ax.xaxis.set_major_locator(mdates.DayLocator(tz=tz))
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%a %d %b", tz=tz))
-    ax.xaxis.set_minor_locator(mdates.HourLocator(byhour=[6, 12, 18], tz=tz))
+    if end - start > timedelta(days=2):
+        ax.xaxis.set_major_locator(mdates.DayLocator(tz=tz))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%a %d %b", tz=tz))
+        ax.xaxis.set_minor_locator(mdates.HourLocator(byhour=[6, 12, 18], tz=tz))
+    else:
+        # Every 3 hours, with the date shown at midnight.
+        locator = mdates.HourLocator(byhour=range(0, 24, 3), tz=tz)
+        formatter = mdates.ConciseDateFormatter(locator, tz=tz)
+        formatter.zero_formats[3] = "%a %d %b"  # midnight tick
+        formatter.offset_formats = [""] * len(formatter.offset_formats)  # no date below the axis
+        ax.xaxis.set_major_locator(locator)
+        ax.xaxis.set_major_formatter(formatter)
+        ax.xaxis.set_minor_locator(mdates.HourLocator(tz=tz))
 
     fig.suptitle(name, x=0.01, ha="left", fontsize="large")
     handles = ax.get_legend_handles_labels()[0] + ax_out.get_legend_handles_labels()[0]
