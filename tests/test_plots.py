@@ -43,13 +43,25 @@ def test_break_gaps_inserts_nan_only_after_long_gaps():
     assert values[:3] == [1.0, 2.0, 3.0] and math.isnan(values[3]) and values[4:] == [4.0, 5.0]
 
 
-def test_draw_zone_plots_every_fifth_reading_with_output_on_secondary_axis():
-    times = [T0 + timedelta(minutes=i) for i in range(12)]
-    temperatures = [17.0 + i / 10 for i in range(12)]
+def plotted_temperatures(n: int) -> list[float]:
+    times = [T0 + timedelta(minutes=i) for i in range(n)]
     fig = Figure()
-    draw_zone(fig, "Upstairs", times, temperatures, [18.0] * 12, [i % 2 == 0 for i in range(12)], T0, times[-1])
+    end = T0 + timedelta(minutes=n)
+    draw_zone(fig, "Upstairs", times, [float(i) for i in range(n)], [18.0] * n, [False] * n, T0, end)
+    return list(fig.axes[0].lines[0].get_ydata())
+
+
+def test_draw_zone_plots_every_fifth_reading_plus_latest():
+    assert plotted_temperatures(13) == [0.0, 5.0, 10.0, 12.0]
+    assert plotted_temperatures(11) == [0.0, 5.0, 10.0]  # latest already included
+    assert plotted_temperatures(1) == [0.0]
+
+
+def test_draw_zone_has_output_on_secondary_axis():
+    times = [T0 + timedelta(minutes=i) for i in range(12)]
+    fig = Figure()
+    draw_zone(fig, "Upstairs", times, [17.0] * 12, [18.0] * 12, [i % 2 == 0 for i in range(12)], T0, times[-1])
     ax, ax_out = fig.axes
-    assert list(ax.lines[0].get_ydata()) == [17.0, 17.5, 18.0]  # readings 0, 5, 10
     assert ax.get_ylabel() == "°C" and ax_out.get_ylabel() == "Output"
     assert ax.get_shared_x_axes().joined(ax, ax_out)
     assert [t.get_text() for t in fig.legends[0].get_texts()] == ["Temperature", "Setpoint", "Output"]

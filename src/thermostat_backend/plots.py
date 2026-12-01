@@ -58,10 +58,15 @@ def draw_zone(
     end: datetime,
 ) -> None:
     """Draw every DOWNSAMPLE-th reading's temperature and setpoint against time on `fig`, with the output
-    state shaded on a secondary axis."""
-    step = slice(None, None, DOWNSAMPLE)
+    state shaded on a secondary axis. The most recent reading is always included, so the plot reaches it."""
+    keep = list(range(0, len(times), DOWNSAMPLE))
+    if times and keep[-1] != len(times) - 1:
+        keep.append(len(times) - 1)
     times, temperatures, setpoints, output_levels = break_gaps(
-        times[step], temperatures[step], setpoints[step], [float(o) for o in outputs[step]]
+        [times[i] for i in keep],
+        [temperatures[i] for i in keep],
+        [setpoints[i] for i in keep],
+        [float(outputs[i]) for i in keep],
     )
     ax = fig.add_subplot()
 
