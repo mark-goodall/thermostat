@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from matplotlib.figure import Figure
 
 from thermostat_backend.db import Database
-from thermostat_backend.plots import break_gaps, draw_zone, group_by_zone
+from thermostat_backend.plots import break_gaps, draw_zone, group_by_zone, zone_sort_key
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
@@ -21,17 +21,24 @@ def test_zone_readings_since_filters_and_orders_across_offsets(tmp_path):
     assert [(r[1], r[2], r[4]) for r in rows] == [("A", 2.0, False), ("B", 4.0, False), ("A", 3.0, True)]
 
 
-def test_group_by_zone_sorts_zones_and_keeps_order():
+def test_group_by_zone_puts_upstairs_first_and_keeps_order():
     rows = [
         ((T0).isoformat(), "Upstairs", 17.0, 18.0, False),
         ((T0).isoformat(), "Downstairs", 19.0, 20.0, True),
+        ((T0).isoformat(), "Annexe", 19.0, 20.0, True),
         ((T0 + timedelta(minutes=1)).isoformat(), "Upstairs", 17.1, 18.0, True),
     ]
     zones = group_by_zone(rows)
-    assert list(zones) == ["Downstairs", "Upstairs"]
+    assert list(zones) == ["Upstairs", "Annexe", "Downstairs"]
     times, temperatures, setpoints, outputs = zones["Upstairs"]
     assert temperatures == [17.0, 17.1] and setpoints == [18.0, 18.0] and outputs == [False, True]
     assert times[1] - times[0] == timedelta(minutes=1) and times[0].tzinfo is not None
+
+
+def test_zone_sort_key_ignores_case_and_sorts_rest_by_name():
+    names = ["kitchen", "Downstairs", "UPSTAIRS", "annexe"]
+    assert sorted(names, key=zone_sort_key) == ["UPSTAIRS", "annexe", "Downstairs", "kitchen"]
+    assert sorted(["b", "A"], key=zone_sort_key) == ["A", "b"]  # no Upstairs: just by name
 
 
 def test_break_gaps_inserts_nan_only_after_long_gaps():

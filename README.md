@@ -38,7 +38,7 @@ Needs `Authorization: Bearer <key>`. Deletes power-downs that have already ended
 
 ## Pages
 
-- `/`: public, no login. One plot per zone of the last 7 days: temperature and setpoint in °C, with the output state shaded on a secondary axis. Times are in the server's local time zone. Every 5th reading is plotted, plus the most recent one, to keep the page small. Plotted points more than 10 minutes apart aren't joined, so time the board was offline shows as a gap.
+- `/`: public, no login. One plot per zone of the last 7 days, Upstairs first (any case) and the rest by name (`ZONE_ORDER` in `plots.py`): temperature and setpoint in °C, with the output state shaded on a secondary axis. Times are in the server's local time zone. Every 5th reading is plotted, plus the most recent one, to keep the page small. Plotted points more than 10 minutes apart aren't joined, so time the board was offline shows as a gap.
 
 The other pages need a login from the users file:
 

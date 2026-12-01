@@ -11,12 +11,19 @@ PUBLISH_INTERVAL = timedelta(minutes=1)  # how often the board publishes
 DOWNSAMPLE = 5  # plot every 5th reading, to keep the SVG small
 PLOT_INTERVAL = DOWNSAMPLE * PUBLISH_INTERVAL  # spacing of plotted points
 MAX_GAP = 2 * PLOT_INTERVAL  # plotted points further apart than this are not joined up
+ZONE_ORDER = ["upstairs"]  # zones plotted first, in this order (case-insensitive); the rest follow by name
+
+
+def zone_sort_key(name: str) -> tuple[int, str]:
+    folded = name.casefold()
+    first = [zone.casefold() for zone in ZONE_ORDER]
+    return (first.index(folded) if folded in first else len(first), folded)
 
 
 def group_by_zone(
     rows: list[tuple[str, str, float, float, bool]],
 ) -> dict[str, tuple[list[datetime], list[float], list[float], list[bool]]]:
-    """Split (time, name, temperature, setpoint, output) rows into per-zone series, zones sorted by name.
+    """Split (time, name, temperature, setpoint, output) rows into per-zone series, ordered by zone_sort_key.
     Times are converted to server local time."""
     zones: dict[str, tuple[list, list, list, list]] = defaultdict(lambda: ([], [], [], []))
     for time, name, temperature, setpoint, output in rows:
@@ -25,7 +32,7 @@ def group_by_zone(
         temperatures.append(temperature)
         setpoints.append(setpoint)
         outputs.append(output)
-    return dict(sorted(zones.items()))
+    return {name: zones[name] for name in sorted(zones, key=zone_sort_key)}
 
 
 def break_gaps(times: list[datetime], *series: list[float]) -> tuple[list[datetime], ...]:
