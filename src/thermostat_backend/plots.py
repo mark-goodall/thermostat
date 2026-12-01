@@ -10,6 +10,7 @@ from matplotlib.figure import Figure
 
 PUBLISH_INTERVAL = timedelta(minutes=1)  # how often the board publishes
 GAP_FACTOR = 2  # plotted points more than this many plot intervals apart are not joined up
+TEMPERATURE_RANGE = (10.0, 35.0)  # °C, fixed on every plot so they can be compared at a glance
 ZONE_ORDER = ["upstairs"]  # zones plotted first, in this order (case-insensitive); the rest follow by name
 
 
@@ -99,6 +100,7 @@ def draw_zone(
     ax.plot(times, temperatures, color="tab:blue", linewidth=1.2, label="Temperature")
     ax.step(times, setpoints, where="post", color="tab:red", linewidth=1, linestyle="--", label="Setpoint")
     ax.set_ylabel("°C")
+    ax.set_ylim(*TEMPERATURE_RANGE)
     ax.grid(True, alpha=0.3)
 
     tz = start.tzinfo

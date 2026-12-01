@@ -98,5 +98,6 @@ def test_draw_zone_has_output_on_secondary_axis():
     draw_zone(fig, "Upstairs", times, [17.0] * 12, [18.0] * 12, [i % 2 == 0 for i in range(12)], T0, times[-1], 5)
     ax, ax_out = fig.axes
     assert ax.get_ylabel() == "°C" and ax_out.get_ylabel() == "Output"
+    assert ax.get_ylim() == (10.0, 35.0)
     assert ax.get_shared_x_axes().joined(ax, ax_out)
     assert [t.get_text() for t in fig.legends[0].get_texts()] == ["Temperature", "Setpoint", "Output"]

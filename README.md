@@ -38,7 +38,7 @@ Needs `Authorization: Bearer <key>`. Deletes power-downs that have already ended
 
 ## Pages
 
-- `/`: public, no login. A plot per zone of the last 24 hours (every 2nd reading), then of the last 7 days (every 5th reading), each with the most recent reading added. Zones go Upstairs first (any case), then the rest by name (`ZONE_ORDER` in `plots.py`). Each plot shows temperature and setpoint in °C, with the output state shaded on a secondary axis. Times are in the server's local time zone. Plotted points more than twice their usual spacing apart aren't joined, so time the board was offline shows as a gap. The sections are set by `HISTORY_VIEWS` in `pages.py`.
+- `/`: public, no login. A plot per zone of the last 24 hours (every 2nd reading), then of the last 7 days (every 5th reading), each with the most recent reading added. Zones go Upstairs first (any case), then the rest by name (`ZONE_ORDER` in `plots.py`). Each plot shows temperature and setpoint in °C on a fixed 10–35 °C scale (`TEMPERATURE_RANGE` in `plots.py`), with the output state shaded on a secondary axis. Times are in the server's local time zone. Plotted points more than twice their usual spacing apart aren't joined, so time the board was offline shows as a gap. The sections are set by `HISTORY_VIEWS` in `pages.py`.
 
 The other pages need a login from the users file:
 
