@@ -148,8 +148,8 @@ pub async fn handle<S: Read + Write, P: Platform>(
                     )?;
                     write!(
                         w,
-                        ",\"stack_used\":{},\"stack_size\":{}",
-                        st.stack_used, st.stack_size
+                        ",\"stack_used\":{},\"stack_size\":{},\"heap_free\":{},\"heap_min_free\":{},\"heap_size\":{}",
+                        st.stack_used, st.stack_size, st.heap_free, st.heap_min_free, st.heap_size
                     )?;
                     match st.hold_remaining_s {
                         Some(r) => write!(w, ",\"hold_remaining_s\":{r}")?,
@@ -1907,6 +1907,9 @@ mod tests {
                 zones: self.zone_status.iter().copied().collect(),
                 stack_used: 0,
                 stack_size: 0,
+                heap_free: 30000,
+                heap_min_free: 20000,
+                heap_size: 98768,
                 heating: false,
                 heat_request: false,
                 heating_reason: "no sensor reading",
@@ -2512,6 +2515,10 @@ mod tests {
         );
         let json = get(&mut p, "/api/status", "").text();
         assert!(json.contains("\"output_disabled\":true"), "{json}");
+        assert!(
+            json.contains("\"heap_free\":30000,\"heap_min_free\":20000,\"heap_size\":98768"),
+            "{json}"
+        );
         let api = |p: &mut Fake, body: &str| {
             send(
                 p,

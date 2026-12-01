@@ -247,6 +247,7 @@ impl Platform for Handle {
                 .collect();
             // Summary: the first heating zone (or the first zone) and the longest hold.
             let lead = zones.iter().find(|z| z.heating).unwrap_or(&zones[0]);
+            let heap = esp_alloc::HEAP.stats();
             DeviceStatus {
                 uptime_s: Instant::now().as_secs(),
                 network: d.network.clone(),
@@ -259,6 +260,9 @@ impl Platform for Handle {
                 zones: zones.clone(),
                 stack_used: crate::stack::peak_used() as u32,
                 stack_size: crate::stack::size() as u32,
+                heap_free: (heap.size - heap.current_usage) as u32,
+                heap_min_free: (heap.size - heap.max_usage) as u32,
+                heap_size: heap.size as u32,
                 unix_time: d.clock.unix_s(Instant::now().as_micros()),
                 time_synced_ago_s: d.clock.since_sync_s(Instant::now().as_micros()),
             }

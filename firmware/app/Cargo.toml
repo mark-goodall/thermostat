@@ -31,7 +31,7 @@ esp-openeth = { workspace = true, optional = true }
 esp-hal = { workspace = true, features = ["esp32", "log-04", "unstable"] }
 esp-rtos = { workspace = true, features = ["embassy", "esp-alloc", "esp32", "log-04"] }
 esp-radio = { workspace = true, optional = true, features = ["esp-alloc", "esp32", "log-04", "unstable", "wifi", "ble", "coex"] }
-esp-alloc = { workspace = true, features = ["esp32"] }
+esp-alloc = { workspace = true, features = ["esp32", "internal-heap-stats"] }
 esp-println = { workspace = true, features = ["esp32", "log-04"] }
 esp-storage = { workspace = true, features = ["esp32", "embedded-storage"] }
 

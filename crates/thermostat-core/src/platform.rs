@@ -100,6 +100,11 @@ pub struct DeviceStatus {
     /// Deepest main-stack use since boot and the stack size, in bytes (0 = unknown).
     pub stack_used: u32,
     pub stack_size: u32,
+    /// Heap bytes free now, the fewest free since boot, and the heap size
+    /// (all 0 = unknown).
+    pub heap_free: u32,
+    pub heap_min_free: u32,
+    pub heap_size: u32,
     /// Unix time (seconds), once NTP has synchronised.
     pub unix_time: Option<i64>,
     /// Seconds since the last successful NTP sync.
