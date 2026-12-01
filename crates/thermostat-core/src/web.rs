@@ -966,10 +966,8 @@ fn heating_rows(
     controls: bool,
 ) -> core::fmt::Result {
     let controls = controls && !st.output_disabled;
-    w.write_str("<tr><td>Sensors</td><td>")?;
     if st.zones.len() > 1 {
         // Several zones: one row each, with its relay state and its sensors.
-        w.write_str("</td></tr>")?;
         for (z, zs) in st.zones.iter().enumerate() {
             w.write_str("<tr><td>")?;
             zone_name(w, s, z)?;
@@ -998,6 +996,7 @@ fn heating_rows(
         }
         return Ok(());
     }
+    w.write_str("<tr><td>Sensors</td><td>")?;
     if s.temp_sensors.is_empty() {
         w.write_str("no sensors selected (see Settings)")?;
     }
@@ -2304,6 +2303,7 @@ mod tests {
         assert!(down < up);
         assert!(html[down..up].contains("<b>Sensor 1</b> <b>19.0 °C</b>"));
         assert!(!html.contains("A1:A1:A1"), "no addresses on the status page");
+        assert!(!html.contains("Sensors</td>"), "no empty sensors row with zones");
         assert!(html[up..].contains("0 h 10 min to go") && html[up..].contains("22.0 °C"));
         let json = get(&mut p, "/api/status", "").text();
         assert!(
