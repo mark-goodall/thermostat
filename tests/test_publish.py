@@ -4,7 +4,8 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from thermostat_backend.app import create_app, load_api_keys
+from thermostat_backend.app import create_app
+from thermostat_backend.auth import ApiKeys
 
 SAMPLE = {
     "time": "2026-07-01T16:20:00+01:00",
@@ -22,16 +23,21 @@ def db_path(tmp_path):
 
 
 @pytest.fixture
-def client(tmp_path, db_path):
+def api_keys(tmp_path):
     keys_file = tmp_path / "keys.txt"
     keys_file.write_text("# thermostat keys\nkey-one\n\n  key-two  \n")
-    return TestClient(create_app(load_api_keys(keys_file), db_path))
+    return ApiKeys(keys_file)
 
 
-def test_load_api_keys_skips_comments_and_blanks(tmp_path):
-    f = tmp_path / "k.txt"
-    f.write_text("# c\n\na\n b \n")
-    assert load_api_keys(f) == ["a", "b"]
+@pytest.fixture
+def client(api_keys, db_path):
+    return TestClient(create_app(api_keys, db_path))
+
+
+def test_created_api_key_works_immediately(client, api_keys):
+    key = api_keys.create(created_by="alice")
+    r = client.post("/publish", json=SAMPLE, headers={"Authorization": f"Bearer {key}"})
+    assert r.status_code == 201
 
 
 @pytest.mark.parametrize("key", ["key-one", "key-two"])

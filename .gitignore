@@ -14,3 +14,5 @@ wheels/
 *.db-shm
 *.db-wal
 api_keys.txt
+users.txt
+.nicegui/

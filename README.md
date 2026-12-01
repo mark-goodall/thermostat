@@ -5,11 +5,14 @@ FastAPI server that records thermostat readings to SQLite.
 ## Run
 
 ```sh
-echo "$(openssl rand -hex 32)" > api_keys.txt   # one key per line; blank lines and # comments ignored
-uv run thermostat-backend --api-keys api_keys.txt --db thermostat.db --host 0.0.0.0 --port 8000
+uv run thermostat-add-user users.txt alice      # prompts for a password; creates users.txt if missing
+touch api_keys.txt                              # create keys on the Users page, or add your own, one per line
+uv run thermostat-backend --api-keys api_keys.txt --users users.txt --db thermostat.db --host 0.0.0.0 --port 8000
 ```
 
-Keys are read once at startup, so restart the server after you edit the file.
+In both files blank lines and `#` comments are ignored. The server reads them at startup and appends to them when you add users or keys from the Users page; restart it after editing either file by hand. Users file lines are `username:scrypt$<n>$<r>$<p>$<salt>$<hash>`.
+
+Web sessions are kept in `.nicegui/` in the working directory and end when the server restarts.
 
 ## Endpoints
 
@@ -33,15 +36,22 @@ Needs `Authorization: Bearer <key>`. Deletes power-downs that have already ended
 [{"start": "2026-12-02T09:00:00+00:00", "end": "2026-12-02T13:00:00+00:00"}]
 ```
 
-## Power-down page
+## Pages
 
-`http://<host>:8000/power-down` is a NiceGUI page for adding and removing scheduled power-downs. Times are entered in the server's local time zone. Power-downs that have ended stay listed until the next `GET /schedule` deletes them. The page has no login, so anyone who can reach the server can change the schedule.
+- `/`: public, no login. One plot per zone of the last 7 days: temperature and setpoint in °C, with the output state shaded on a secondary axis. Times are in the server's local time zone. Every 5th reading is plotted, to keep the page small. Plotted points more than 10 minutes apart aren't joined, so time the board was offline shows as a gap.
+
+The other pages need a login from the users file:
+
+- `/power-down`: add and remove scheduled power-downs. Times are entered in the server's local time zone. Power-downs that have ended stay listed until the next `GET /schedule` deletes them.
+- `/users`: lists users, adds users, and creates API keys. A new key is shown once and works straight away.
+
+Every logged-in user can do everything, including adding users. There's no way to remove users or keys from the pages; edit the files and restart.
 
 ## Database
 
 - `readings(id, time, output_disabled)`: one row per publish.
 - `zone_readings(reading_id, time, name, temperature, setpoint, output)`: one row per zone.
-- `power_down(id, start_time, end_time)`: planned power-downs, indexed on `start_time`. Managed from the power-down page.
+- `power_down(id, start_time, end_time)`: planned power-downs, indexed on `start_time`. Managed from `/power-down`.
 
 `time` is stored as text exactly as the board sent it, with its offset. Text order is not time order across a clock change, so convert to UTC when sorting or comparing: `ORDER BY unixepoch(time)`.
 

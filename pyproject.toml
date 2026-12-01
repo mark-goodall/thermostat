@@ -9,12 +9,14 @@ authors = [
 requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.165.0",
+    "matplotlib>=3.11.2",
     "nicegui>=4.1.0",
     "uvicorn[standard]>=0.55.0",
 ]
 
 [project.scripts]
 thermostat-backend = "thermostat_backend:main"
+thermostat-add-user = "thermostat_backend.auth:add_user_main"
 
 [build-system]
 requires = ["uv_build>=0.11.32,<0.12.0"]

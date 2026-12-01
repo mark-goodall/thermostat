@@ -1,4 +1,3 @@
-import secrets
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
@@ -7,6 +6,7 @@ from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AwareDatetime, BaseModel
 
+from thermostat_backend.auth import ApiKeys
 from thermostat_backend.db import Database
 
 
@@ -32,16 +32,7 @@ SCHEDULE_WINDOW = timedelta(days=3)
 SCHEDULE_MAX_ENTRIES = 4
 
 
-def load_api_keys(path: Path) -> list[str]:
-    keys = []
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            keys.append(line)
-    return keys
-
-
-def create_app(api_keys: list[str], db_path: Path) -> FastAPI:
+def create_app(api_keys: ApiKeys, db_path: Path) -> FastAPI:
     app = FastAPI(title="Thermostat backend")
     db = Database(db_path)
     app.state.db = db
@@ -50,12 +41,7 @@ def create_app(api_keys: list[str], db_path: Path) -> FastAPI:
     def require_api_key(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> None:
-        # Compare against every key so timing does not reveal which one matched.
-        supplied = credentials.credentials.encode() if credentials else b""
-        valid = False
-        for key in api_keys:
-            valid |= secrets.compare_digest(supplied, key.encode())
-        if not valid:
+        if not api_keys.is_valid(credentials.credentials if credentials else ""):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing API key",

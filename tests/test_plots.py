@@ -1,0 +1,55 @@
+import math
+from datetime import UTC, datetime, timedelta, timezone
+
+from matplotlib.figure import Figure
+
+from thermostat_backend.db import Database
+from thermostat_backend.plots import break_gaps, draw_zone, group_by_zone
+
+T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+
+def test_zone_readings_since_filters_and_orders_across_offsets(tmp_path):
+    db = Database(tmp_path / "t.db")
+    # Same instant as T0 written as 13:00+01:00, which sorts after 12:01+00:00 as text but is earlier.
+    bst = T0.astimezone(timezone(timedelta(hours=1)))
+    db.record(T0 - timedelta(days=8), False, [("A", 1.0, 2.0, False)])  # too old
+    db.record(T0 + timedelta(minutes=1), False, [("A", 3.0, 2.0, True)])
+    db.record(bst, False, [("B", 4.0, 5.0, False), ("A", 2.0, 2.0, False)])
+
+    rows = db.zone_readings_since(T0 - timedelta(days=7))
+    assert [(r[1], r[2], r[4]) for r in rows] == [("A", 2.0, False), ("B", 4.0, False), ("A", 3.0, True)]
+
+
+def test_group_by_zone_sorts_zones_and_keeps_order():
+    rows = [
+        ((T0).isoformat(), "Upstairs", 17.0, 18.0, False),
+        ((T0).isoformat(), "Downstairs", 19.0, 20.0, True),
+        ((T0 + timedelta(minutes=1)).isoformat(), "Upstairs", 17.1, 18.0, True),
+    ]
+    zones = group_by_zone(rows)
+    assert list(zones) == ["Downstairs", "Upstairs"]
+    times, temperatures, setpoints, outputs = zones["Upstairs"]
+    assert temperatures == [17.0, 17.1] and setpoints == [18.0, 18.0] and outputs == [False, True]
+    assert times[1] - times[0] == timedelta(minutes=1) and times[0].tzinfo is not None
+
+
+def test_break_gaps_inserts_nan_only_after_long_gaps():
+    # Plotted points are 5 minutes apart; up to 10 is joined, more is a gap.
+    minutes = [0, 5, 15, 30, 35]
+    times = [T0 + timedelta(minutes=m) for m in minutes]
+    out_times, values = break_gaps(times, [1.0, 2.0, 3.0, 4.0, 5.0])
+    assert out_times == times[:3] + [times[2] + timedelta(minutes=5)] + times[3:]
+    assert values[:3] == [1.0, 2.0, 3.0] and math.isnan(values[3]) and values[4:] == [4.0, 5.0]
+
+
+def test_draw_zone_plots_every_fifth_reading_with_output_on_secondary_axis():
+    times = [T0 + timedelta(minutes=i) for i in range(12)]
+    temperatures = [17.0 + i / 10 for i in range(12)]
+    fig = Figure()
+    draw_zone(fig, "Upstairs", times, temperatures, [18.0] * 12, [i % 2 == 0 for i in range(12)], T0, times[-1])
+    ax, ax_out = fig.axes
+    assert list(ax.lines[0].get_ydata()) == [17.0, 17.5, 18.0]  # readings 0, 5, 10
+    assert ax.get_ylabel() == "°C" and ax_out.get_ylabel() == "Output"
+    assert ax.get_shared_x_axes().joined(ax, ax_out)
+    assert [t.get_text() for t in fig.legends[0].get_texts()] == ["Temperature", "Setpoint", "Output"]

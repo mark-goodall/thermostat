@@ -3,7 +3,8 @@ from pathlib import Path
 
 import uvicorn
 
-from thermostat_backend.app import create_app, load_api_keys
+from thermostat_backend.app import create_app
+from thermostat_backend.auth import ApiKeys, Users
 from thermostat_backend.pages import setup_pages
 
 
@@ -13,17 +14,27 @@ def main() -> None:
         "--api-keys",
         type=Path,
         required=True,
-        help="text file with one API key per line (blank lines and # comments ignored)",
+        help="text file with one API key per line (blank lines and # comments ignored); new keys are appended",
+    )
+    parser.add_argument(
+        "--users",
+        type=Path,
+        required=True,
+        help="text file of username:salted-hash lines for the web pages; create it with thermostat-add-user",
     )
     parser.add_argument("--db", type=Path, default=Path("thermostat.db"), help="SQLite database path")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
-    keys = load_api_keys(args.api_keys)
-    if not keys:
-        parser.error(f"no API keys found in {args.api_keys}")
+    for path in (args.api_keys, args.users):
+        if not path.is_file():
+            parser.error(f"{path} does not exist")
+    api_keys = ApiKeys(args.api_keys)
+    users = Users(args.users)
+    if not users.names():
+        parser.error(f"no users in {args.users}; add one with: thermostat-add-user {args.users} <username>")
 
-    app = create_app(keys, args.db)
-    setup_pages(app, app.state.db)
+    app = create_app(api_keys, args.db)
+    setup_pages(app, app.state.db, users, api_keys)
     uvicorn.run(app, host=args.host, port=args.port)

@@ -53,6 +53,16 @@ class Database:
             )
         return reading_id
 
+    def zone_readings_since(self, since: datetime) -> list[tuple[str, str, float, float, bool]]:
+        """(time, name, temperature, setpoint, output) for readings after `since`, oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT time, name, temperature, setpoint, output FROM zone_readings"
+                " WHERE unixepoch(time) > unixepoch(?) ORDER BY unixepoch(time), name",
+                (since.isoformat(),),
+            ).fetchall()
+        return [(time, name, temperature, setpoint, bool(output)) for time, name, temperature, setpoint, output in rows]
+
     def power_downs_between(self, after: datetime, before: datetime, limit: int) -> list[tuple[str, str]]:
         """The first `limit` power-downs not ended by `after` and starting before `before` (so
         including any in progress at `after`), as stored, earliest first."""
