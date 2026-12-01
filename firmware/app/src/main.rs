@@ -16,6 +16,7 @@ mod device;
 mod heating;
 mod mdns;
 mod net;
+mod remote;
 mod serial;
 mod sntp;
 mod stack;
@@ -156,6 +157,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(mdns::task(stack, dev).unwrap());
     spawner.spawn(sntp::task(stack, dev).unwrap());
     spawner.spawn(zones::task(stack, dev).unwrap());
+    spawner.spawn(remote::task(stack, dev).unwrap());
     // Board pins: zone relays on GPIO16 (and GPIO17 on the dual board), active
     // high; status LED on GPIO23.
     let out = |pin: esp_hal::gpio::AnyPin<'static>| {

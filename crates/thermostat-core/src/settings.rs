@@ -14,7 +14,7 @@ pub const SETTINGS_SUBTYPE: u8 = 0x40; // custom: thermostat settings
 pub const SETTINGS_LABEL: &str = "settings";
 
 /// Upper bound of an encoded [`Settings`].
-pub const MAX_ENCODED: usize = 640;
+pub const MAX_ENCODED: usize = 896;
 
 pub type Str32 = String<32>;
 
@@ -48,9 +48,18 @@ pub struct Settings {
     pub timezone: Str48,
     /// Names of the heating zones (empty = "Zone 1", "Zone 2", ...).
     pub zone_names: [ZoneName; MAX_ZONES],
+    /// Home server (see `remote`): `a.b.c.d[:port]`; empty = no server.
+    pub server: Str32,
+    /// Paths on the server for publishing state and fetching off windows
+    /// (empty = that part is off).
+    pub publish_path: Str48,
+    pub schedule_path: Str48,
+    /// Sent to the server as `Authorization: Bearer <key>`.
+    pub api_key: ApiKey,
 }
 
 pub type Str48 = String<48>;
+pub type ApiKey = String<64>;
 
 pub fn str48(s: &str) -> Str48 {
     let mut out = String::new();
@@ -110,6 +119,10 @@ impl Default for Settings {
             ntp_server: str48("pool.ntp.org"),
             timezone: str48("UTC0"),
             zone_names: Default::default(),
+            server: String::new(),
+            publish_path: String::new(),
+            schedule_path: String::new(),
+            api_key: String::new(),
         }
     }
 }
@@ -153,6 +166,10 @@ mod tag {
     pub const SENSOR_ZONES: u8 = 16;
     /// Per zone: a length byte and the UTF-8 name.
     pub const ZONE_NAMES: u8 = 17;
+    pub const SERVER: u8 = 18;
+    pub const PUBLISH_PATH: u8 = 19;
+    pub const SCHEDULE_PATH: u8 = 20;
+    pub const API_KEY: u8 = 21;
 }
 
 struct Writer<'a> {
@@ -232,6 +249,16 @@ impl Settings {
             }
             w.field(tag::ZONE_NAMES, &names[..len]);
         }
+        for (t, v) in [
+            (tag::SERVER, self.server.as_str()),
+            (tag::PUBLISH_PATH, self.publish_path.as_str()),
+            (tag::SCHEDULE_PATH, self.schedule_path.as_str()),
+            (tag::API_KEY, self.api_key.as_str()),
+        ] {
+            if !v.is_empty() {
+                w.field(t, v.as_bytes());
+            }
+        }
         w.pos
     }
 
@@ -284,6 +311,15 @@ impl Settings {
                 tag::GROUP_KEY => s.group_key = text()?,
                 tag::NTP_SERVER => s.ntp_server = text48()?,
                 tag::TIMEZONE => s.timezone = text48()?,
+                tag::SERVER => s.server = text()?,
+                tag::PUBLISH_PATH => s.publish_path = text48()?,
+                tag::SCHEDULE_PATH => s.schedule_path = text48()?,
+                tag::API_KEY => {
+                    s.api_key = core::str::from_utf8(v)
+                        .ok()
+                        .and_then(|k| ApiKey::try_from(k).ok())
+                        .ok_or(DecodeError::BadValue)?
+                }
                 tag::TEMP_SENSORS => {
                     if v.len() % 6 != 0 {
                         return Err(DecodeError::BadValue);
@@ -391,6 +427,10 @@ mod tests {
             group_key: str32("secret"),
             timezone: str48("GMT0BST,M3.5.0/1,M10.5.0"),
             zone_names: [ZoneName::try_from("Downstairs").unwrap(), ZoneName::new()],
+            server: str32("192.168.88.10:8080"),
+            publish_path: str48("/thermostat/publish"),
+            schedule_path: str48("/thermostat/schedule"),
+            api_key: ApiKey::try_from("0123456789abcdef").unwrap(),
             ..Settings::default()
         };
         let mut buf = [0u8; MAX_ENCODED];
@@ -470,11 +510,14 @@ mod tests {
                 iterations: 1,
                 hash: [0; 32],
             }),
+            server: str32(&"s".repeat(32)),
+            publish_path: str48(&"p".repeat(48)),
+            schedule_path: str48(&"q".repeat(48)),
+            api_key: ApiKey::try_from("k".repeat(64).as_str()).unwrap(),
             ..Settings::default()
         };
         let mut buf = [0u8; MAX_ENCODED];
         let n = s.encode(&mut buf);
-        assert!(n <= MAX_ENCODED);
-        assert_eq!(Settings::decode(&buf[..n]).unwrap(), s);
+        assert!(n <= MAX_ENCODED, "{n}");        assert_eq!(Settings::decode(&buf[..n]).unwrap(), s);
     }
 }

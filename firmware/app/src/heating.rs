@@ -11,6 +11,7 @@ use esp_hal::gpio::Output;
 use thermostat_core::clock::TimeZone;
 use thermostat_core::control::{GroupState, apply_schedules, cc_to_dc, readings};
 use thermostat_core::http::Tenths;
+use thermostat_core::remote;
 
 use crate::board;
 use crate::device::Handle;
@@ -54,6 +55,15 @@ pub async fn task(mut relays: [Output<'static>; board::ZONES], dev: Handle) {
             d.readings = room.clone();
             let min_on_ms = d.settings.min_on_min as u64 * 60_000;
             let now_unix = d.clock.unix_s(Instant::now().as_micros());
+            // Home-server off windows (need the wall clock).
+            let scheduled_off = match now_unix {
+                Some(t) if !d.settings.server.is_empty() => {
+                    d.remote.expire(t);
+                    remote::active(&d.remote.windows, t).is_some()
+                }
+                _ => false,
+            };
+            d.heating.set_scheduled_off(scheduled_off);
             // Heater groups (other boards) only exist on single-zone boards; the
             // dual board's settings never carry a heater id.
             let grouped = !d.settings.heater_id.is_empty();

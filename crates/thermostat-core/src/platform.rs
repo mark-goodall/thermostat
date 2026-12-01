@@ -97,6 +97,10 @@ pub struct DeviceStatus {
     pub hold_remaining_s: Option<u64>,
     /// Every relay switched off by hand until the next restart.
     pub output_disabled: bool,
+    /// Every relay off because a home-server off window is in force.
+    pub scheduled_off: bool,
+    /// The home-server link: off windows and the last results.
+    pub remote: crate::remote::State,
     /// Deepest main-stack use since boot and the stack size, in bytes (0 = unknown).
     pub stack_used: u32,
     pub stack_size: u32,

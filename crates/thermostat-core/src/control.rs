@@ -138,6 +138,8 @@ pub enum Reason {
     Boost,
     /// The output is switched off by hand (see [`Controller::set_output_disabled`]).
     OutputDisabled,
+    /// A home-server off window is in force (see [`Controller::set_scheduled_off`]).
+    ScheduledOff,
 }
 
 /// The rest of the heater group, as seen by this zone (see `zones`).
@@ -221,12 +223,12 @@ impl Thermostat {
 
     /// Output switched off by hand: off at once, ignoring the minimum on time,
     /// no longer requesting heat from the group, and any boost cancelled.
-    fn force_off(&mut self) {
+    fn force_off(&mut self, reason: Reason) {
         self.heating = false;
         self.releasing = None;
         self.hold_until_ms = None;
         self.boost_until_ms = None;
-        self.reason = Reason::OutputDisabled;
+        self.reason = reason;
     }
 
     /// Whether this zone tells the group it keeps the heater on: true while
@@ -379,6 +381,8 @@ pub struct Controller {
     started_heater: bool,
     /// Every relay held off by hand. Not stored: a restart clears it.
     output_disabled: bool,
+    /// Every relay held off by a home-server window (see `remote`).
+    scheduled_off: bool,
 }
 
 impl Controller {
@@ -390,7 +394,19 @@ impl Controller {
             heater_on_since_ms: None,
             started_heater: false,
             output_disabled: false,
+            scheduled_off: false,
         }
+    }
+
+    /// Hold every relay off because a scheduled off window is in force, from
+    /// the next [`update`](Self::update); same effect as
+    /// [`set_output_disabled`](Self::set_output_disabled), which takes precedence.
+    pub fn set_scheduled_off(&mut self, off: bool) {
+        self.scheduled_off = off;
+    }
+
+    pub fn scheduled_off(&self) -> bool {
+        self.scheduled_off
     }
 
     /// Switch every relay off by hand (`true`), or hand control back to the
@@ -440,9 +456,14 @@ impl Controller {
         now_ms: u64,
     ) -> [bool; MAX_ZONES] {
         let mut out = [false; MAX_ZONES];
-        if self.output_disabled {
+        if self.output_disabled || self.scheduled_off {
+            let reason = if self.output_disabled {
+                Reason::OutputDisabled
+            } else {
+                Reason::ScheduledOff
+            };
             for zone in self.zones_mut() {
-                zone.force_off();
+                zone.force_off(reason);
             }
             return out;
         }
@@ -489,6 +510,7 @@ impl Reason {
             Reason::Releasing => "checking that another zone keeps the heater on",
             Reason::Boost => "boost",
             Reason::OutputDisabled => "output disabled until restart",
+            Reason::ScheduledOff => "off by schedule",
         }
     }
 }
@@ -1027,6 +1049,27 @@ mod tests {
             [true, false]
         );
         assert_eq!(c.zones()[0].reason, Reason::BelowBand);
+    }
+
+    #[test]
+    fn scheduled_off_window() {
+        let min = 120_000;
+        let mut c = Controller::new(2);
+        assert_eq!(c.update(&two(1900, 1900), 10, min, ALONE, 0), [true, true]);
+        // A window starts: off at once, inside the minimum on time.
+        c.set_scheduled_off(true);
+        assert_eq!(c.update(&two(1900, 1900), 10, min, ALONE, 5_000), [false, false]);
+        assert!(c.zones().iter().all(|z| z.reason == Reason::ScheduledOff));
+        // The manual switch takes precedence in the reason; ending the window
+        // leaves the output off while it is still disabled by hand.
+        c.set_output_disabled(true);
+        c.update(&two(1900, 1900), 10, min, ALONE, 10_000);
+        assert!(c.zones().iter().all(|z| z.reason == Reason::OutputDisabled));
+        c.set_scheduled_off(false);
+        assert_eq!(c.update(&two(1900, 1900), 10, min, ALONE, 15_000), [false, false]);
+        // Both cleared: normal control, heat at once.
+        c.set_output_disabled(false);
+        assert_eq!(c.update(&two(1900, 2100), 10, min, ALONE, 20_000), [true, false]);
     }
 
     #[test]

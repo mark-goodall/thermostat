@@ -62,6 +62,8 @@ pub struct Device {
     pub clock: WallClock,
     /// Other zones sharing this thermostat's heater.
     pub group: Group,
+    /// Home server link: off windows (RAM only) and the last results.
+    pub remote: thermostat_core::remote::State,
     pub boot: BootState,
     pub network: String<48>,
     pub reboot_requested: bool,
@@ -95,6 +97,7 @@ impl Device {
             readings: Readings::new(),
             clock: WallClock::new(),
             group: Group::new(),
+            remote: Default::default(),
             boot,
             network: String::try_from("starting").unwrap(),
             reboot_requested: false,
@@ -257,6 +260,8 @@ impl Platform for Handle {
                 heating_reason: lead.reason,
                 hold_remaining_s: zones.iter().filter_map(|z| z.hold_remaining_s).max(),
                 output_disabled: d.heating.output_disabled(),
+                scheduled_off: d.heating.scheduled_off(),
+                remote: d.remote.clone(),
                 zones: zones.clone(),
                 stack_used: crate::stack::peak_used() as u32,
                 stack_size: crate::stack::size() as u32,

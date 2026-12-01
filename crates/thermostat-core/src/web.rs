@@ -146,6 +146,7 @@ pub async fn handle<S: Read + Write, P: Platform>(
                         "],\"sensors_used\":{},\"heating\":{},\"heating_reason\":\"{}\",\"min_on_min\":{},\"output_disabled\":{}",
                         st.readings.len(), st.heating, st.heating_reason, s.min_on_min, st.output_disabled
                     )?;
+                    remote_json(w, &s, &st)?;
                     write!(
                         w,
                         ",\"stack_used\":{},\"stack_size\":{},\"heap_free\":{},\"heap_min_free\":{},\"heap_size\":{}",
@@ -658,6 +659,40 @@ fn apply_settings<P: Platform>(
         s.timezone = tz;
     }
 
+    // Home server; older forms and scripts without these fields keep the stored values.
+    if let Some(raw) = http::form_value(form, "server") {
+        let server: Str32 = http::url_decode(raw).ok_or("Server address is too long.")?;
+        let server = crate::settings::str32(server.trim());
+        if !server.is_empty() && crate::remote::parse_server(&server).is_none() {
+            return Err("Server address must be an IP address, optionally with :port.");
+        }
+        s.server = server;
+    }
+    for (name, path) in [
+        ("publish_path", &mut s.publish_path),
+        ("schedule_path", &mut s.schedule_path),
+    ] {
+        if let Some(raw) = http::form_value(form, name) {
+            let p: String<48> = http::url_decode(raw).ok_or("Server paths are at most 48 characters.")?;
+            if !p.is_empty() && !crate::remote::valid_path(&p) {
+                return Err("Server paths must start with / and use only letters, digits and /-._~%?=+,;:@!$*()");
+            }
+            *path = p;
+        }
+    }
+    if http::form_value(form, "clear_api_key").is_some() {
+        s.api_key.clear();
+    } else if let Some(raw) = http::form_value(form, "api_key") {
+        let key: crate::settings::ApiKey =
+            http::url_decode(raw).ok_or("API key is at most 64 characters.")?;
+        if !key.is_empty() {
+            if !crate::remote::valid_key(&key) {
+                return Err("API key: printable characters without spaces.");
+            }
+            s.api_key = key;
+        }
+    }
+
     let previous = core::mem::take(&mut s.temp_sensors);
     for raw in http::form_values(form, "sensor") {
         let text: String<24> = http::url_decode(raw).ok_or("Invalid sensor address.")?;
@@ -954,6 +989,8 @@ fn login_status(
     heating_rows(w, s, st, false)?;
     if st.output_disabled {
         w.write_str("<tr><td>Output</td><td><b>DISABLED</b> <small>(every relay off)</small></td></tr>")?;
+    } else if st.scheduled_off {
+        w.write_str("<tr><td>Output</td><td><b>OFF</b> <small>(off window)</small></td></tr>")?;
     }
     w.write_str("</table>")
 }
@@ -965,7 +1002,7 @@ fn heating_rows(
     st: &crate::platform::DeviceStatus,
     controls: bool,
 ) -> core::fmt::Result {
-    let controls = controls && !st.output_disabled;
+    let controls = controls && !st.output_disabled && !st.scheduled_off;
     if st.zones.len() > 1 {
         // Several zones: one row each, with its relay state and its sensors.
         for (z, zs) in st.zones.iter().enumerate() {
@@ -1087,6 +1124,116 @@ fn sensor_line(
     Ok(())
 }
 
+fn timezone(s: &Settings) -> crate::clock::TimeZone {
+    crate::clock::TimeZone::parse(&s.timezone).unwrap_or(crate::clock::TimeZone::UTC)
+}
+
+/// `"scheduled_off"`, `"off_windows"` (local ISO 8601) and the home-server results.
+fn remote_json(
+    w: &mut BufWriter<'_>,
+    s: &Settings,
+    st: &crate::platform::DeviceStatus,
+) -> core::fmt::Result {
+    let tz = timezone(s);
+    let r = &st.remote;
+    write!(w, ",\"scheduled_off\":{},\"off_windows\":[", st.scheduled_off)?;
+    for (i, win) in r.windows.iter().enumerate() {
+        write!(
+            w,
+            "{}{{\"start\":\"{}\",\"end\":\"{}\"}}",
+            if i > 0 { "," } else { "" },
+            tz.local(win.start),
+            tz.local(win.end)
+        )?;
+    }
+    w.write_str("],\"server\":")?;
+    if s.server.is_empty() {
+        return w.write_str("null");
+    }
+    w.write_str("{\"published_ok\":")?;
+    match r.published_ok {
+        Some(ok) => write!(w, "{ok}")?,
+        None => w.write_str("null")?,
+    }
+    w.write_str(",\"schedule_fetched\":")?;
+    match r.fetched_at {
+        Some(t) => write!(w, "\"{}\"", tz.local(t))?,
+        None => w.write_str("null")?,
+    }
+    for (k, e) in [("publish_error", &r.publish_error), ("schedule_error", &r.schedule_error)] {
+        write!(w, ",\"{k}\":")?;
+        match e {
+            Some(e) => json_str(w, e)?,
+            None => w.write_str("null")?,
+        }
+    }
+    w.write_str("}")
+}
+
+/// `2026-12-01 22:00` in the configured timezone.
+fn local_minute(w: &mut BufWriter<'_>, s: &Settings, unix_s: i64) -> core::fmt::Result {
+    let l = timezone(s).local(unix_s);
+    write!(
+        w,
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        l.year, l.month, l.day, l.hour, l.minute
+    )
+}
+
+/// The home-server row of the status table: planned off windows and the
+/// results of the last publish and schedule fetch.
+fn remote_row(
+    w: &mut BufWriter<'_>,
+    s: &Settings,
+    st: &crate::platform::DeviceStatus,
+) -> core::fmt::Result {
+    if s.server.is_empty() {
+        return Ok(());
+    }
+    let r = &st.remote;
+    w.write_str("<tr><td>Off windows</td><td>")?;
+    if r.windows.is_empty() {
+        w.write_str("none planned")?;
+    }
+    for (i, win) in r.windows.iter().enumerate() {
+        if i > 0 {
+            w.write_str("<br>")?;
+        }
+        local_minute(w, s, win.start)?;
+        w.write_str(" – ")?;
+        local_minute(w, s, win.end)?;
+    }
+    w.write_str("</td></tr><tr><td>Home server</td><td>")?;
+    if !s.publish_path.is_empty() {
+        match (r.published_ok, &r.publish_error) {
+            (None, _) if st.unix_time.is_none() => {
+                w.write_str("publish: waiting for NTP to set the clock")?
+            }
+            (None, _) => w.write_str("publish: not yet")?,
+            (Some(true), _) => w.write_str("publish: ok")?,
+            (Some(false), Some(e)) => write!(w, "{}", Escape(e))?,
+            (Some(false), None) => w.write_str("publish: failed")?,
+        }
+    }
+    if !s.schedule_path.is_empty() {
+        if !s.publish_path.is_empty() {
+            w.write_str("<br>")?;
+        }
+        match (&r.schedule_error, r.fetched_at) {
+            (Some(e), _) => write!(w, "{}", Escape(e))?,
+            (None, Some(t)) => {
+                w.write_str("schedule fetched ")?;
+                local_minute(w, s, t)?;
+            }
+            (None, None) => w.write_str("schedule: not fetched yet")?,
+        }
+        if r.schedule_error.is_some() && r.fetched_at.is_some() {
+            w.write_str(" <small>(keeping the last schedule)</small>")?;
+        }
+    }
+    w.write_str("</td></tr>")
+}
+
 /// Heater group (if any) and the end of the status table.
 fn status_tail(
     w: &mut BufWriter<'_>,
@@ -1102,11 +1249,22 @@ re-enabled or restarted)</small><form method=post action=/output class=b>\
 <button name=disabled value=0>Enable output</button></form></td></tr>",
         )?;
     } else {
+        w.write_str("<tr><td>Output</td><td>")?;
+        match st.unix_time.and_then(|t| crate::remote::active(&st.remote.windows, t)) {
+            Some(win) if st.scheduled_off => {
+                w.write_str("<b>OFF</b> <small>(off window until ")?;
+                local_minute(w, s, win.end)?;
+                w.write_str(")</small>")?;
+            }
+            _ if st.scheduled_off => w.write_str("<b>OFF</b> <small>(off window)</small>")?,
+            _ => w.write_str("enabled")?,
+        }
         w.write_str(
-            "<tr><td>Output</td><td>enabled<form method=post action=/output class=b>\
+            "<form method=post action=/output class=b>\
 <button name=disabled value=1>Disable output</button></form></td></tr>",
         )?;
     }
+    remote_row(w, s, st)?;
     if let Some(z) = zone {
         write!(
             w,
@@ -1506,6 +1664,27 @@ while any zone requests heat, and the minimum on time applies to the heater as a
         heater_group_fieldset(w, s)?;
     }
     sensor_fieldset(w, s, zones, scheduled, found, now)?;
+    write!(
+        w,
+        "<fieldset><legend>Home server</legend>\
+<label>Address (a.b.c.d[:port]; empty = off)<input name=server value=\"{}\" maxlength=32></label>\
+<label>Publish path (POST each minute)<input name=publish_path value=\"{}\" maxlength=48></label>\
+<label>Schedule path (GET each 5 min)<input name=schedule_path value=\"{}\" maxlength=48></label>\
+<label>API key{}<input type=password name=api_key maxlength=64 autocomplete=new-password></label>{}</fieldset>",
+        Escape(&s.server),
+        Escape(&s.publish_path),
+        Escape(&s.schedule_path),
+        if s.api_key.is_empty() {
+            " — none set"
+        } else {
+            " — set; leave empty to keep"
+        },
+        if s.api_key.is_empty() {
+            ""
+        } else {
+            "<label><input type=checkbox name=clear_api_key> Remove the API key</label>"
+        },
+    )?;
     w.write_str(
         "<fieldset><legend>Admin password</legend>\
 <label>New password (leave empty to keep)<input type=password name=new_password minlength=8 autocomplete=new-password></label>\
@@ -1859,6 +2038,8 @@ mod tests {
         /// (zone, on) per boost request.
         boosts: std::vec::Vec<(usize, bool)>,
         output_disabled: bool,
+        scheduled_off: bool,
+        remote: crate::remote::State,
         group: crate::zones::Group,
         injected: Option<([u8; 6], i16)>,
     }
@@ -1915,6 +2096,8 @@ mod tests {
                 heating_reason: "no sensor reading",
                 hold_remaining_s: self.hold,
                 output_disabled: self.output_disabled,
+                scheduled_off: self.scheduled_off,
+                remote: self.remote.clone(),
                 unix_time: self.time,
                 time_synced_ago_s: self.time.map(|_| 42),
             }
@@ -2215,9 +2398,12 @@ mod tests {
         p.settings.zone_names = core::array::from_fn(|_| {
             crate::settings::ZoneName::try_from("<".repeat(16).as_str()).unwrap()
         });
+        p.settings.server = crate::settings::str32("255.255.255.255:65535");
+        p.settings.publish_path = crate::settings::str48(&std::format!("/{}", "p".repeat(47)));
+        p.settings.schedule_path = p.settings.publish_path.clone();
+        p.settings.api_key = crate::settings::ApiKey::try_from("k".repeat(64).as_str()).unwrap();
         for path in ["/", "/settings"] {
-            let r = get(&mut p, path, &cookie);
-            assert!(
+            let r = get(&mut p, path, &cookie);            assert!(
                 r.text().ends_with("</html>"),
                 "dual {path} truncated ({} bytes)",
                 r.text().len()
@@ -2537,6 +2723,100 @@ mod tests {
         assert!(!p.output_disabled);
         let json = get(&mut p, "/api/status", "").text();
         assert!(json.contains("\"output_disabled\":false"), "{json}");
+    }
+
+    #[test]
+    fn home_server_settings_and_status() {
+        use crate::platform::ZoneStatus;
+        use crate::remote::{Window, parse_iso8601};
+        let (mut p, cookie) = provisioned();
+        p.zone_status = std::vec![ZoneStatus::default()];
+        let base = "hostname=t&ssid=&setpoint=20.0&hysteresis=0.5";
+        let save = |p: &mut Fake, extra: &str| {
+            post(p, "/settings", &cookie, std::format!("{base}&{extra}").as_bytes()).text()
+        };
+        for bad in [
+            "server=host.local",
+            "server=10.0.0.1%3A99999",
+            "server=10.0.0.1&publish_path=publish",
+            "server=10.0.0.1&publish_path=%2Fa+b",
+            "server=10.0.0.1&schedule_path=%2Fa%26b",
+            "server=10.0.0.1&api_key=a+b",
+        ] {
+            let html = save(&mut p, bad);
+            assert!(html.contains("class=err"), "{bad} accepted");
+        }
+        assert!(p.settings.server.is_empty());
+        let html = save(
+            &mut p,
+            "server=192.168.88.10%3A8080&publish_path=%2Fthermostat%2Fpublish\
+&schedule_path=%2Fthermostat%2Fschedule&api_key=s3cret-key",
+        );
+        assert!(html.contains("Saved"), "{html}");
+        assert_eq!(p.settings.server, "192.168.88.10:8080");
+        assert_eq!(p.settings.publish_path, "/thermostat/publish");
+        assert_eq!(p.settings.schedule_path, "/thermostat/schedule");
+        assert_eq!(p.settings.api_key, "s3cret-key");
+        // The key is never shown; an empty field keeps it.
+        let html = get(&mut p, "/settings", &cookie).text();
+        assert!(!html.contains("s3cret") && html.contains("API key — set; leave empty to keep"));
+        assert!(save(&mut p, "server=192.168.88.10%3A8080&api_key=").contains("Saved"));
+        assert_eq!(p.settings.api_key, "s3cret-key");
+        let html = get(&mut p, "/", &cookie).text();
+        assert!(
+            html.contains("publish: waiting for NTP to set the clock<br>schedule: not fetched yet"),
+            "{html}"
+        );
+
+        // Status: an off window in force, one planned; the last fetch failed.
+        let now = parse_iso8601("2026-12-01T22:30:00Z").unwrap();
+        p.time = Some(now);
+        p.scheduled_off = true;
+        p.remote.windows = [
+            ("2026-12-01T22:00:00Z", "2026-12-01T23:00:00Z"),
+            ("2026-12-02T06:00:00Z", "2026-12-02T07:15:00Z"),
+        ]
+        .iter()
+        .map(|(a, b)| Window {
+            start: parse_iso8601(a).unwrap(),
+            end: parse_iso8601(b).unwrap(),
+        })
+        .collect();
+        p.remote.fetched_at = Some(now - 600);
+        p.remote.published_ok = Some(true);
+        p.remote.schedule_error = Some(crate::remote::error(format_args!("schedule: HTTP 401")));
+        let html = get(&mut p, "/", &cookie).text();
+        assert!(
+            html.contains("<b>OFF</b> <small>(off window until 2026-12-01 23:00)</small>")
+                && html.contains("Disable output")
+                && !html.contains("Boost 1 h")
+                && html.contains("2026-12-01 22:00 – 2026-12-01 23:00<br>2026-12-02 06:00 – 2026-12-02 07:15")
+                && html.contains("publish: ok<br>schedule: HTTP 401 <small>(keeping the last schedule)</small>"),
+            "{html}"
+        );
+        let json = get(&mut p, "/api/status", "").text();
+        assert!(
+            json.contains(
+                "\"scheduled_off\":true,\"off_windows\":[{\"start\":\"2026-12-01T22:00:00+00:00\",\
+\"end\":\"2026-12-01T23:00:00+00:00\"},{\"start\":\"2026-12-02T06:00:00+00:00\",\
+\"end\":\"2026-12-02T07:15:00+00:00\"}],\"server\":{\"published_ok\":true,\
+\"schedule_fetched\":\"2026-12-01T22:20:00+00:00\",\"publish_error\":null,\
+\"schedule_error\":\"schedule: HTTP 401\"}"
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("s3cret"), "no key in the status");
+        let html = get(&mut p, "/login", "").text();
+        assert!(html.contains("<b>OFF</b> <small>(off window)</small>"), "{html}");
+
+        // Turning the server off removes its rows and reports null.
+        assert!(save(&mut p, "server=").contains("Saved"));
+        p.scheduled_off = false;
+        p.remote = Default::default();
+        let html = get(&mut p, "/", &cookie).text();
+        assert!(!html.contains("Home server") && !html.contains("Off windows"), "{html}");
+        let json = get(&mut p, "/api/status", "").text();
+        assert!(json.contains("\"off_windows\":[],\"server\":null"), "{json}");
     }
 
     #[test]
