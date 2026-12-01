@@ -1,0 +1,27 @@
+[project]
+name = "thermostat-backend"
+version = "0.1.0"
+description = "FastAPI backend that records thermostat zone readings to SQLite"
+readme = "README.md"
+authors = [
+    { name = "Mark Goodall", email = "mark.goodall@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.165.0",
+    "nicegui>=4.1.0",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[project.scripts]
+thermostat-backend = "thermostat_backend:main"
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.17.0",
+    "pytest>=9.2.0",
+]

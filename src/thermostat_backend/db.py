@@ -1,0 +1,91 @@
+import sqlite3
+import threading
+from datetime import datetime
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS readings (
+    id              INTEGER PRIMARY KEY,
+    time            TEXT    NOT NULL,  -- board's local time, ISO 8601 with offset
+    output_disabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS zone_readings (
+    reading_id  INTEGER NOT NULL REFERENCES readings(id),
+    time        TEXT    NOT NULL,  -- same as readings.time
+    name        TEXT    NOT NULL,
+    temperature REAL    NOT NULL,
+    setpoint    REAL    NOT NULL,
+    output      INTEGER NOT NULL,
+    PRIMARY KEY (reading_id, name)
+);
+CREATE INDEX IF NOT EXISTS readings_time ON readings(time);
+CREATE INDEX IF NOT EXISTS zone_readings_time ON zone_readings(time);
+CREATE TABLE IF NOT EXISTS power_down (
+    id         INTEGER PRIMARY KEY,
+    start_time TEXT NOT NULL,  -- ISO 8601 with offset
+    end_time   TEXT NOT NULL   -- ISO 8601 with offset
+);
+CREATE INDEX IF NOT EXISTS power_down_start_time ON power_down(start_time);
+"""
+
+
+class Database:
+    def __init__(self, path: Path) -> None:
+        # FastAPI runs sync endpoints in a thread pool, so share one connection behind a lock.
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.executescript(SCHEMA)
+        self._lock = threading.Lock()
+
+    def record(self, time: datetime, output_disabled: bool, zones: list[tuple[str, float, float, bool]]) -> int:
+        time_text = time.isoformat()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO readings (time, output_disabled) VALUES (?, ?)",
+                (time_text, output_disabled),
+            )
+            reading_id = cur.lastrowid
+            self._conn.executemany(
+                "INSERT INTO zone_readings (reading_id, time, name, temperature, setpoint, output)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                [(reading_id, time_text, *zone) for zone in zones],
+            )
+        return reading_id
+
+    def power_downs_between(self, after: datetime, before: datetime, limit: int) -> list[tuple[str, str]]:
+        """The first `limit` power-downs not ended by `after` and starting before `before` (so
+        including any in progress at `after`), as stored, earliest first."""
+        # Compare as epoch seconds: stored offsets can differ, so text order is not time order.
+        with self._lock:
+            return self._conn.execute(
+                "SELECT start_time, end_time FROM power_down"
+                " WHERE unixepoch(end_time) > unixepoch(?) AND unixepoch(start_time) < unixepoch(?)"
+                " ORDER BY unixepoch(start_time) LIMIT ?",
+                (after.isoformat(), before.isoformat(), limit),
+            ).fetchall()
+
+    def power_downs(self) -> list[tuple[int, str, str]]:
+        """All power-downs as (id, start_time, end_time), earliest first."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT id, start_time, end_time FROM power_down ORDER BY unixepoch(start_time)"
+            ).fetchall()
+
+    def add_power_down(self, start: datetime, end: datetime) -> int:
+        with self._lock, self._conn:
+            return self._conn.execute(
+                "INSERT INTO power_down (start_time, end_time) VALUES (?, ?)",
+                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+            ).lastrowid
+
+    def delete_power_down(self, power_down_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM power_down WHERE id = ?", (power_down_id,))
+
+    def prune_power_downs(self, now: datetime) -> int:
+        """Delete power-downs with end_time < now; returns how many were deleted."""
+        with self._lock, self._conn:
+            return self._conn.execute(
+                "DELETE FROM power_down WHERE unixepoch(end_time) < unixepoch(?)", (now.isoformat(),)
+            ).rowcount
