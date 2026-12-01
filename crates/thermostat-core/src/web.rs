@@ -673,9 +673,12 @@ fn apply_settings<P: Platform>(
         ("schedule_path", &mut s.schedule_path),
     ] {
         if let Some(raw) = http::form_value(form, name) {
-            let p: String<48> = http::url_decode(raw).ok_or("Server paths are at most 48 characters.")?;
+            let p: String<48> =
+                http::url_decode(raw).ok_or("Server paths are at most 48 characters.")?;
             if !p.is_empty() && !crate::remote::valid_path(&p) {
-                return Err("Server paths must start with / and use only letters, digits and /-._~%?=+,;:@!$*()");
+                return Err(
+                    "Server paths must start with / and use only letters, digits and /-._~%?=+,;:@!$*()",
+                );
             }
             *path = p;
         }
@@ -988,7 +991,9 @@ fn login_status(
     w.write_str("<table>")?;
     heating_rows(w, s, st, false)?;
     if st.output_disabled {
-        w.write_str("<tr><td>Output</td><td><b>DISABLED</b> <small>(every relay off)</small></td></tr>")?;
+        w.write_str(
+            "<tr><td>Output</td><td><b>DISABLED</b> <small>(every relay off)</small></td></tr>",
+        )?;
     } else if st.scheduled_off {
         w.write_str("<tr><td>Output</td><td><b>OFF</b> <small>(off window)</small></td></tr>")?;
     }
@@ -1136,7 +1141,11 @@ fn remote_json(
 ) -> core::fmt::Result {
     let tz = timezone(s);
     let r = &st.remote;
-    write!(w, ",\"scheduled_off\":{},\"off_windows\":[", st.scheduled_off)?;
+    write!(
+        w,
+        ",\"scheduled_off\":{},\"off_windows\":[",
+        st.scheduled_off
+    )?;
     for (i, win) in r.windows.iter().enumerate() {
         write!(
             w,
@@ -1160,7 +1169,10 @@ fn remote_json(
         Some(t) => write!(w, "\"{}\"", tz.local(t))?,
         None => w.write_str("null")?,
     }
-    for (k, e) in [("publish_error", &r.publish_error), ("schedule_error", &r.schedule_error)] {
+    for (k, e) in [
+        ("publish_error", &r.publish_error),
+        ("schedule_error", &r.schedule_error),
+    ] {
         write!(w, ",\"{k}\":")?;
         match e {
             Some(e) => json_str(w, e)?,
@@ -1250,7 +1262,10 @@ re-enabled or restarted)</small><form method=post action=/output class=b>\
         )?;
     } else {
         w.write_str("<tr><td>Output</td><td>")?;
-        match st.unix_time.and_then(|t| crate::remote::active(&st.remote.windows, t)) {
+        match st
+            .unix_time
+            .and_then(|t| crate::remote::active(&st.remote.windows, t))
+        {
             Some(win) if st.scheduled_off => {
                 w.write_str("<b>OFF</b> <small>(off window until ")?;
                 local_minute(w, s, win.end)?;
@@ -2403,7 +2418,8 @@ mod tests {
         p.settings.schedule_path = p.settings.publish_path.clone();
         p.settings.api_key = crate::settings::ApiKey::try_from("k".repeat(64).as_str()).unwrap();
         for path in ["/", "/settings"] {
-            let r = get(&mut p, path, &cookie);            assert!(
+            let r = get(&mut p, path, &cookie);
+            assert!(
                 r.text().ends_with("</html>"),
                 "dual {path} truncated ({} bytes)",
                 r.text().len()
@@ -2491,8 +2507,14 @@ mod tests {
         let up = html.find("<tr><td>Up stairs</td>").expect("zone row");
         assert!(down < up);
         assert!(html[down..up].contains("<b>Sensor 1</b> <b>19.0 °C</b>"));
-        assert!(!html.contains("A1:A1:A1"), "no addresses on the status page");
-        assert!(!html.contains("Sensors</td>"), "no empty sensors row with zones");
+        assert!(
+            !html.contains("A1:A1:A1"),
+            "no addresses on the status page"
+        );
+        assert!(
+            !html.contains("Sensors</td>"),
+            "no empty sensors row with zones"
+        );
         assert!(html[up..].contains("0 h 10 min to go") && html[up..].contains("22.0 °C"));
         let json = get(&mut p, "/api/status", "").text();
         assert!(
@@ -2733,7 +2755,13 @@ mod tests {
         p.zone_status = std::vec![ZoneStatus::default()];
         let base = "hostname=t&ssid=&setpoint=20.0&hysteresis=0.5";
         let save = |p: &mut Fake, extra: &str| {
-            post(p, "/settings", &cookie, std::format!("{base}&{extra}").as_bytes()).text()
+            post(
+                p,
+                "/settings",
+                &cookie,
+                std::format!("{base}&{extra}").as_bytes(),
+            )
+            .text()
         };
         for bad in [
             "server=host.local",
@@ -2790,8 +2818,12 @@ mod tests {
             html.contains("<b>OFF</b> <small>(off window until 2026-12-01 23:00)</small>")
                 && html.contains("Disable output")
                 && !html.contains("Boost 1 h")
-                && html.contains("2026-12-01 22:00 – 2026-12-01 23:00<br>2026-12-02 06:00 – 2026-12-02 07:15")
-                && html.contains("publish: ok<br>schedule: HTTP 401 <small>(keeping the last schedule)</small>"),
+                && html.contains(
+                    "2026-12-01 22:00 – 2026-12-01 23:00<br>2026-12-02 06:00 – 2026-12-02 07:15"
+                )
+                && html.contains(
+                    "publish: ok<br>schedule: HTTP 401 <small>(keeping the last schedule)</small>"
+                ),
             "{html}"
         );
         let json = get(&mut p, "/api/status", "").text();
@@ -2807,16 +2839,25 @@ mod tests {
         );
         assert!(!json.contains("s3cret"), "no key in the status");
         let html = get(&mut p, "/login", "").text();
-        assert!(html.contains("<b>OFF</b> <small>(off window)</small>"), "{html}");
+        assert!(
+            html.contains("<b>OFF</b> <small>(off window)</small>"),
+            "{html}"
+        );
 
         // Turning the server off removes its rows and reports null.
         assert!(save(&mut p, "server=").contains("Saved"));
         p.scheduled_off = false;
         p.remote = Default::default();
         let html = get(&mut p, "/", &cookie).text();
-        assert!(!html.contains("Home server") && !html.contains("Off windows"), "{html}");
+        assert!(
+            !html.contains("Home server") && !html.contains("Off windows"),
+            "{html}"
+        );
         let json = get(&mut p, "/api/status", "").text();
-        assert!(json.contains("\"off_windows\":[],\"server\":null"), "{json}");
+        assert!(
+            json.contains("\"off_windows\":[],\"server\":null"),
+            "{json}"
+        );
     }
 
     #[test]
@@ -2846,7 +2887,15 @@ mod tests {
             "{html}"
         );
         // View only: no buttons other than logging in, no device details.
-        for hidden in ["Boost 1 h", "/output", "Reboot", "Firmware", "Network", "<nav>", "<code>"] {
+        for hidden in [
+            "Boost 1 h",
+            "/output",
+            "Reboot",
+            "Firmware",
+            "Network",
+            "<nav>",
+            "<code>",
+        ] {
             assert!(!html.contains(hidden), "{hidden} in {html}");
         }
         p.output_disabled = true;

@@ -304,7 +304,11 @@ impl Platform for Handle {
             if d.heating.output_disabled() != disabled {
                 log::info!(
                     "output {} by hand",
-                    if disabled { "disabled (until restart)" } else { "enabled" }
+                    if disabled {
+                        "disabled (until restart)"
+                    } else {
+                        "enabled"
+                    }
                 );
             }
             d.heating.set_output_disabled(disabled);

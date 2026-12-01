@@ -518,6 +518,7 @@ mod tests {
         };
         let mut buf = [0u8; MAX_ENCODED];
         let n = s.encode(&mut buf);
-        assert!(n <= MAX_ENCODED, "{n}");        assert_eq!(Settings::decode(&buf[..n]).unwrap(), s);
+        assert!(n <= MAX_ENCODED, "{n}");
+        assert_eq!(Settings::decode(&buf[..n]).unwrap(), s);
     }
 }

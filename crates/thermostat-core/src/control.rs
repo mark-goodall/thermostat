@@ -1058,7 +1058,10 @@ mod tests {
         assert_eq!(c.update(&two(1900, 1900), 10, min, ALONE, 0), [true, true]);
         // A window starts: off at once, inside the minimum on time.
         c.set_scheduled_off(true);
-        assert_eq!(c.update(&two(1900, 1900), 10, min, ALONE, 5_000), [false, false]);
+        assert_eq!(
+            c.update(&two(1900, 1900), 10, min, ALONE, 5_000),
+            [false, false]
+        );
         assert!(c.zones().iter().all(|z| z.reason == Reason::ScheduledOff));
         // The manual switch takes precedence in the reason; ending the window
         // leaves the output off while it is still disabled by hand.
@@ -1066,10 +1069,16 @@ mod tests {
         c.update(&two(1900, 1900), 10, min, ALONE, 10_000);
         assert!(c.zones().iter().all(|z| z.reason == Reason::OutputDisabled));
         c.set_scheduled_off(false);
-        assert_eq!(c.update(&two(1900, 1900), 10, min, ALONE, 15_000), [false, false]);
+        assert_eq!(
+            c.update(&two(1900, 1900), 10, min, ALONE, 15_000),
+            [false, false]
+        );
         // Both cleared: normal control, heat at once.
         c.set_output_disabled(false);
-        assert_eq!(c.update(&two(1900, 2100), 10, min, ALONE, 20_000), [true, false]);
+        assert_eq!(
+            c.update(&two(1900, 2100), 10, min, ALONE, 20_000),
+            [true, false]
+        );
     }
 
     #[test]
@@ -1082,7 +1091,10 @@ mod tests {
         assert_eq!(c.update(&room(1800), 10, 60_000, busy, 0), [true, false]);
         assert!(c.requesting());
         c.set_output_disabled(true);
-        assert_eq!(c.update(&room(1800), 10, 60_000, busy, 1_000), [false, false]);
+        assert_eq!(
+            c.update(&room(1800), 10, 60_000, busy, 1_000),
+            [false, false]
+        );
         // No request and no pending release: the group just sees us leave.
         assert!(!c.requesting());
         assert!(c.zones()[0].release_pending().is_none());

@@ -159,7 +159,11 @@ pub async fn task(stack: Stack<'static>, mut dev: Handle) {
             if ok {
                 crate::heating::RECHECK.signal(());
             }
-            let wait = if timed { remote::SCHEDULE_MS } else { remote::PUBLISH_MS };
+            let wait = if timed {
+                remote::SCHEDULE_MS
+            } else {
+                remote::PUBLISH_MS
+            };
             fetch_due = Some(Instant::now() + Duration::from_millis(wait));
         }
 

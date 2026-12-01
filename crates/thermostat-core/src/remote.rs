@@ -113,7 +113,10 @@ pub fn parse_iso8601(s: &str) -> Option<i64> {
     let year = num(0..4)? as i32;
     let month = num(5..7)?;
     let day = num(8..10)?;
-    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') || !matches!(b.get(10), Some(b'T' | b't' | b' ')) {
+    if b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || !matches!(b.get(10), Some(b'T' | b't' | b' '))
+    {
         return None;
     }
     let hour = num(11..13)?;
@@ -151,7 +154,20 @@ pub fn parse_iso8601(s: &str) -> Option<i64> {
         }
         _ => return None,
     };
-    let days_in = [31, 28 + leap(year) as u32, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let days_in = [
+        31,
+        28 + leap(year) as u32,
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     if !(1..=12).contains(&month)
         || day == 0
         || day > days_in[month as usize - 1]
@@ -303,7 +319,8 @@ pub fn parse_windows(body: &str, now: i64) -> Result<Windows, &'static str> {
                 return Err("schedule window ends before it starts");
             }
             if end > now {
-                all.push(Window { start, end }).map_err(|_| "schedule has too many windows")?;
+                all.push(Window { start, end })
+                    .map_err(|_| "schedule has too many windows")?;
             }
             if j.eat(b']') {
                 break;
@@ -398,7 +415,10 @@ pub fn request_head(
         "{method} {path} HTTP/1.0\r\nHost: {server}\r\nAuthorization: Bearer {key}\r\n"
     )?;
     if let Some(n) = body_len {
-        write!(w, "Content-Type: application/json\r\nContent-Length: {n}\r\n")?;
+        write!(
+            w,
+            "Content-Type: application/json\r\nContent-Length: {n}\r\n"
+        )?;
     } else {
         w.write_str("Accept: application/json\r\n")?;
     }
@@ -420,9 +440,20 @@ mod tests {
 
     #[test]
     fn server_addresses() {
-        assert_eq!(parse_server("192.168.88.10"), Some(([192, 168, 88, 10], 80)));
+        assert_eq!(
+            parse_server("192.168.88.10"),
+            Some(([192, 168, 88, 10], 80))
+        );
         assert_eq!(parse_server("10.0.0.1:8080"), Some(([10, 0, 0, 1], 8080)));
-        for bad in ["", "10.0.0", "10.0.0.1.2", "10.0.0.256", "host.local", "10.0.0.1:", "10.0.0.1:0"] {
+        for bad in [
+            "",
+            "10.0.0",
+            "10.0.0.1.2",
+            "10.0.0.256",
+            "host.local",
+            "10.0.0.1:",
+            "10.0.0.1:0",
+        ] {
             assert_eq!(parse_server(bad), None, "{bad}");
         }
     }
@@ -443,13 +474,16 @@ mod tests {
             parse_iso8601("2026-07-01T07:30:00+01:00"),
             parse_iso8601("2026-07-01T06:30:00Z")
         );
-        assert_eq!(parse_iso8601("2028-02-29T00:00:00Z").map(|t| t % 86_400), Some(0));
+        assert_eq!(
+            parse_iso8601("2028-02-29T00:00:00Z").map(|t| t % 86_400),
+            Some(0)
+        );
         for bad in [
-            "2026-12-01T22:00:00",     // no offset
-            "2026-12-01",              // no time
-            "2026-13-01T22:00:00Z",    // month
-            "2026-02-29T22:00:00Z",    // not a leap year
-            "2026-12-01T24:00:00Z",    // hour
+            "2026-12-01T22:00:00",  // no offset
+            "2026-12-01",           // no time
+            "2026-13-01T22:00:00Z", // month
+            "2026-02-29T22:00:00Z", // not a leap year
+            "2026-12-01T24:00:00Z", // hour
             "2026-12-01T22:00:00+1:00",
             "2026-12-01T22:00:00Zjunk",
             "1796162400",
@@ -522,8 +556,7 @@ mod tests {
 
     #[test]
     fn publish_body() {
-        let mut s = Settings::default();
-        s.hostname = crate::settings::str32("thermostat");
+        let mut s = Settings::default(); // hostname "thermostat"
         s.zone_names[0] = crate::settings::ZoneName::try_from("Up\"stairs").unwrap();
         let reading = |addr: u8, t: i32, sp: i16, zone: u8| SensorReading {
             addr: [addr; 6],
@@ -563,8 +596,9 @@ mod tests {
             let t = uk.local(parse_iso8601(utc).unwrap());
             publish_json(&mut out, &s, &t, &zones[..1], &readings, true).unwrap();
             assert!(
-                out.starts_with(&std::format!(r#"{{"thermostat":"thermostat","time":"{local}","zones":["#))
-                    && out.ends_with(r#""output_disabled":true}"#),
+                out.starts_with(&std::format!(
+                    r#"{{"thermostat":"thermostat","time":"{local}","zones":["#
+                )) && out.ends_with(r#""output_disabled":true}"#),
                 "{out}"
             );
         }
@@ -573,7 +607,15 @@ mod tests {
     #[test]
     fn requests_and_replies() {
         let mut head = std::string::String::new();
-        request_head(&mut head, "POST", "/t/publish", "10.0.0.1:8080", "k3y", Some(42)).unwrap();
+        request_head(
+            &mut head,
+            "POST",
+            "/t/publish",
+            "10.0.0.1:8080",
+            "k3y",
+            Some(42),
+        )
+        .unwrap();
         assert_eq!(
             head,
             "POST /t/publish HTTP/1.0\r\nHost: 10.0.0.1:8080\r\nAuthorization: Bearer k3y\r\n\
@@ -583,7 +625,10 @@ Content-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\
             parse_reply(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n[]"),
             Some((200, &b"[]"[..]))
         );
-        assert_eq!(parse_reply(b"HTTP/1.0 401 Unauthorized\r\n\r\n"), Some((401, &b""[..])));
+        assert_eq!(
+            parse_reply(b"HTTP/1.0 401 Unauthorized\r\n\r\n"),
+            Some((401, &b""[..]))
+        );
         assert_eq!(parse_reply(b"HTTP/1.1 200 OK\r\n"), None);
         assert_eq!(parse_reply(b"garbage\r\n\r\n"), None);
     }
