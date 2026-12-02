@@ -1,0 +1,3 @@
+[submodule "models/SBC_Model_Framework"]
+	path = models/SBC_Model_Framework
+	url = https://github.com/hominoids/SBC_Model_Framework.git
