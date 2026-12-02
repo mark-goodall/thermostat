@@ -26,5 +26,17 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "httpx2>=2.17.0",
+    "pre-commit>=4.7.0",
     "pytest>=9.2.0",
+    "ruff==0.17.6",
 ]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, import sorting, pyupgrade, bugbear
+select = ["E", "W", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -42,10 +42,11 @@ def old_db(tmp_path):
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA_V0)
     conn.execute("INSERT INTO readings (time, output_disabled) VALUES ('2026-12-02T10:00:00+00:00', 0)")
+    conn.execute("INSERT INTO zone_readings VALUES (1, '2026-12-02T10:00:00+00:00', 'Upstairs', 17.8, 20.0, 1)")
     conn.execute(
-        "INSERT INTO zone_readings VALUES (1, '2026-12-02T10:00:00+00:00', 'Upstairs', 17.8, 20.0, 1)"
+        "INSERT INTO power_down (start_time, end_time)"
+        " VALUES ('2026-12-03T09:00:00+00:00', '2026-12-03T13:00:00+00:00')"
     )
-    conn.execute("INSERT INTO power_down (start_time, end_time) VALUES ('2026-12-03T09:00:00+00:00', '2026-12-03T13:00:00+00:00')")
     conn.commit()
     conn.close()
     return path

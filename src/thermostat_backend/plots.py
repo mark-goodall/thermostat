@@ -20,12 +20,14 @@ def zone_sort_key(name: str) -> tuple[int, str]:
     return (first.index(folded) if folded in first else len(first), folded)
 
 
-def group_by_zone(
-    rows: list[tuple[str, str, float, float, bool]],
-) -> dict[str, tuple[list[datetime], list[float], list[float], list[bool]]]:
+type ZoneSeries = tuple[list[datetime], list[float], list[float], list[bool]]
+"""One zone's (times, temperatures, setpoints, outputs), oldest first."""
+
+
+def group_by_zone(rows: list[tuple[str, str, float, float, bool]]) -> dict[str, ZoneSeries]:
     """Split (time, name, temperature, setpoint, output) rows into per-zone series, ordered by zone_sort_key.
     Times are converted to server local time."""
-    zones: dict[str, tuple[list, list, list, list]] = defaultdict(lambda: ([], [], [], []))
+    zones: dict[str, ZoneSeries] = defaultdict(lambda: ([], [], [], []))
     for time, name, temperature, setpoint, output in rows:
         times, temperatures, setpoints, outputs = zones[name]
         times.append(datetime.fromisoformat(time).astimezone())
@@ -35,18 +37,19 @@ def group_by_zone(
     return {name: zones[name] for name in sorted(zones, key=zone_sort_key)}
 
 
-def since(
-    series: tuple[list[datetime], list[float], list[float], list[bool]], start: datetime
-) -> tuple[list[datetime], list[float], list[float], list[bool]]:
+def since(series: ZoneSeries, start: datetime) -> ZoneSeries:
     """The part of a zone's series (oldest first) after `start`."""
-    times = series[0]
+    times, temperatures, setpoints, outputs = series
     first = bisect.bisect_right(times, start)
-    return tuple(values[first:] for values in series)  # type: ignore[return-value]
+    return times[first:], temperatures[first:], setpoints[first:], outputs[first:]
 
 
-def break_gaps(times: list[datetime], *series: list[float], interval: timedelta) -> tuple[list[datetime], ...]:
+def break_gaps(
+    times: list[datetime], *series: list[float], interval: timedelta
+) -> tuple[list[datetime], list[list[float]]]:
     """Where points `interval` apart are more than GAP_FACTOR intervals apart, hold the last values for one
-    interval and then insert NaN, so lines and shading stop instead of bridging the time the board was offline."""
+    interval and then insert NaN, so lines and shading stop instead of bridging the time the board was offline.
+    Returns the new times and the new value series, in the order given."""
     out_times: list[datetime] = []
     out_series: list[list[float]] = [[] for _ in series]
     for i, t in enumerate(times):
@@ -55,9 +58,9 @@ def break_gaps(times: list[datetime], *series: list[float], interval: timedelta)
             for out in out_series:
                 out.append(math.nan)
         out_times.append(t)
-        for out, values in zip(out_series, series):
+        for out, values in zip(out_series, series, strict=True):
             out.append(values[i])
-    return out_times, *out_series
+    return out_times, out_series
 
 
 FIGURE_KWARGS = {"figsize": (10, 3.4), "layout": "constrained"}
@@ -79,32 +82,34 @@ def draw_zone(
     keep = list(range(0, len(times), step))
     if times and keep[-1] != len(times) - 1:
         keep.append(len(times) - 1)
-    times, temperatures, setpoints, output_levels = break_gaps(
+    plot_times, (plot_temperatures, plot_setpoints, output_levels) = break_gaps(
         [times[i] for i in keep],
         [temperatures[i] for i in keep],
         [setpoints[i] for i in keep],
         [float(outputs[i]) for i in keep],
         interval=step * PUBLISH_INTERVAL,
     )
+    # Matplotlib date numbers: what it converts datetimes to internally, and what its type stubs expect.
+    x = mdates.date2num(plot_times)
     ax = fig.add_subplot()
 
     # Output on a twin axis drawn behind the temperatures, as a filled step (on/off held until the next reading).
     ax_out = ax.twinx()
     ax.set_zorder(ax_out.get_zorder() + 1)
     ax.patch.set_visible(False)
-    ax_out.fill_between(times, output_levels, step="post", color="tab:orange", alpha=0.25, linewidth=0, label="Output")
+    ax_out.fill_between(x, output_levels, step="post", color="tab:orange", alpha=0.25, linewidth=0, label="Output")
     ax_out.set_ylim(0, 1.05)
     ax_out.set_yticks([0, 1], ["off", "on"])
     ax_out.set_ylabel("Output")
 
-    ax.plot(times, temperatures, color="tab:blue", linewidth=1.2, label="Temperature")
-    ax.step(times, setpoints, where="post", color="tab:red", linewidth=1, linestyle="--", label="Setpoint")
+    ax.plot(x, plot_temperatures, color="tab:blue", linewidth=1.2, label="Temperature")
+    ax.step(x, plot_setpoints, where="post", color="tab:red", linewidth=1, linestyle="--", label="Setpoint")
     ax.set_ylabel("°C")
     ax.set_ylim(*TEMPERATURE_RANGE)
     ax.grid(True, alpha=0.3)
 
     tz = start.tzinfo
-    ax.set_xlim(start, end)
+    ax.set_xlim(mdates.date2num(start), mdates.date2num(end))
     if end - start > timedelta(days=2):
         ax.xaxis.set_major_locator(mdates.DayLocator(tz=tz))
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%a %d %b", tz=tz))

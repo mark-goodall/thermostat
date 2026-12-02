@@ -1,6 +1,7 @@
 import math
 from datetime import UTC, datetime, timedelta, timezone
 
+import numpy as np
 from matplotlib.figure import Figure
 
 from thermostat_backend.db import Database
@@ -45,7 +46,7 @@ def test_break_gaps_inserts_nan_only_after_long_gaps():
     # Plotted points are 5 minutes apart; up to 10 is joined, more is a gap.
     minutes = [0, 5, 15, 30, 35]
     times = [T0 + timedelta(minutes=m) for m in minutes]
-    out_times, values = break_gaps(times, [1.0, 2.0, 3.0, 4.0, 5.0], interval=timedelta(minutes=5))
+    out_times, (values,) = break_gaps(times, [1.0, 2.0, 3.0, 4.0, 5.0], interval=timedelta(minutes=5))
     assert out_times == times[:3] + [times[2] + timedelta(minutes=5)] + times[3:]
     assert values[:3] == [1.0, 2.0, 3.0] and math.isnan(values[3]) and values[4:] == [4.0, 5.0]
 
@@ -70,7 +71,7 @@ def plotted_temperatures(n: int, step: int) -> list[float]:
     fig = Figure()
     end = T0 + timedelta(minutes=n)
     draw_zone(fig, "Upstairs", times, [float(i) for i in range(n)], [18.0] * n, [False] * n, T0, end, step)
-    return list(fig.axes[0].lines[0].get_ydata())
+    return np.asarray(fig.axes[0].lines[0].get_ydata()).tolist()
 
 
 def test_draw_zone_plots_every_nth_reading_plus_latest():

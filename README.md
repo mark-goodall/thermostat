@@ -70,8 +70,16 @@ The old server keeps working on a migrated database, so you can migrate first an
 1. `uv run thermostat-migrate thermostat.db` (the running server can stay up; it just leaves `humidity` empty)
 2. update the code and restart the server.
 
-## Tests
+## Development
 
 ```sh
-uv run pytest
+uv run pytest                 # tests
+uv run pre-commit install     # once per clone: checks on commit, tests on push
+uv run pre-commit run --all-files
 ```
+
+The commit hooks check whitespace, YAML/TOML, private keys and large files, run ruff (lint with fixes, then format), type-check the whole project with ty (with the locked dependencies; `--frozen` stops the hook's own uv changing `uv.lock`), and check `uv.lock` matches `pyproject.toml`. The push hook runs the tests. Ruff's settings are in `pyproject.toml`.
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the same commit hooks and the tests on every push to `main` and every pull request.
+
+Ruff, the uv hook and the uv in CI are pinned to set versions (ruff 0.17.6, uv 0.11.32). Upgrade them together: `pyproject.toml`, `.pre-commit-config.yaml` and `ci.yml`. ty is pinned by the ty hook's `rev` (v1.0.0).

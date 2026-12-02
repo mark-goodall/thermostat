@@ -55,9 +55,7 @@ class Database:
                 f"run `thermostat-migrate {path}` first"
             )
         elif version > LATEST_VERSION:
-            raise SchemaVersionError(
-                f"{path} has schema version {version}, newer than this server's {LATEST_VERSION}"
-            )
+            raise SchemaVersionError(f"{path} has schema version {version}, newer than this server's {LATEST_VERSION}")
         self._lock = threading.Lock()
 
     def record(
@@ -79,6 +77,7 @@ class Database:
                 " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [(reading_id, time_text, *zone) for zone in zones],
             )
+        assert reading_id is not None  # always set after a successful INSERT
         return reading_id
 
     def zone_readings_since(self, since: datetime) -> list[tuple[str, str, float, float, bool]]:
@@ -112,10 +111,12 @@ class Database:
 
     def add_power_down(self, start: datetime, end: datetime) -> int:
         with self._lock, self._conn:
-            return self._conn.execute(
+            power_down_id = self._conn.execute(
                 "INSERT INTO power_down (start_time, end_time) VALUES (?, ?)",
                 (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
             ).lastrowid
+        assert power_down_id is not None  # always set after a successful INSERT
+        return power_down_id
 
     def delete_power_down(self, power_down_id: int) -> None:
         with self._lock, self._conn:

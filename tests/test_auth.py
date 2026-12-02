@@ -28,7 +28,14 @@ def test_users_add_persists_and_verifies(tmp_path):
 
 @pytest.mark.parametrize(
     ("username", "password"),
-    [("alice", "password1"), ("", "password1"), ("a b", "password1"), ("a:b", "password1"), ("#a", "password1"), ("bob", "short")],
+    [
+        ("alice", "password1"),
+        ("", "password1"),
+        ("a b", "password1"),
+        ("a:b", "password1"),
+        ("#a", "password1"),
+        ("bob", "short"),
+    ],
 )
 def test_users_add_rejects(tmp_path, username, password):
     path = tmp_path / "users.txt"
@@ -54,7 +61,12 @@ def test_api_keys_create_appends_after_unterminated_line(tmp_path):
 
 @pytest.mark.parametrize(
     ("path", "expected"),
-    [("/users", "/users"), ("//evil.example", "/power-down"), ("https://evil.example", "/power-down"), ("/\\evil", "/power-down")],
+    [
+        ("/users", "/users"),
+        ("//evil.example", "/power-down"),
+        ("https://evil.example", "/power-down"),
+        ("/\\evil", "/power-down"),
+    ],
 )
 def test_safe_redirect(path, expected):
     assert safe_redirect(path) == expected

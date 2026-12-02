@@ -59,9 +59,7 @@ def setup_pages(app: FastAPI, db: Database, users: Users, api_keys: ApiKeys) -> 
                 ui.label(username)
                 ui.button("Log out", icon="logout", on_click=logout).props("flat color=white")
             else:
-                ui.button("Log in", icon="login", on_click=lambda: ui.navigate.to("/login")).props(
-                    "flat color=white"
-                )
+                ui.button("Log in", icon="login", on_click=lambda: ui.navigate.to("/login")).props("flat color=white")
 
     @ui.page("/", title="Thermostat history")
     async def history_page() -> None:
@@ -105,9 +103,7 @@ def setup_pages(app: FastAPI, db: Database, users: Users, api_keys: ApiKeys) -> 
         with ui.card().classes("absolute-center w-80"):
             ui.label("Thermostat").classes("text-2xl")
             username = ui.input("Username").classes("w-full").on("keydown.enter", try_login)
-            password = (
-                ui.input("Password", password=True).classes("w-full").on("keydown.enter", try_login)
-            )
+            password = ui.input("Password", password=True).classes("w-full").on("keydown.enter", try_login)
             ui.button("Log in", on_click=try_login).classes("w-full")
         return None
 
@@ -217,9 +213,11 @@ def setup_pages(app: FastAPI, db: Database, users: Users, api_keys: ApiKeys) -> 
             with ui.card().classes("w-full"):
                 ui.label("Add user").classes("text-lg")
                 new_username = ui.input("Username").classes("w-full")
-                new_password = ui.input(
-                    "Password", password=True, password_toggle_button=True
-                ).classes("w-full").props(f'hint="At least {MIN_PASSWORD_LENGTH} characters"')
+                new_password = (
+                    ui.input("Password", password=True, password_toggle_button=True)
+                    .classes("w-full")
+                    .props(f'hint="At least {MIN_PASSWORD_LENGTH} characters"')
+                )
                 repeat_password = ui.input("Repeat password", password=True).classes("w-full")
                 ui.button("Add user", icon="person_add", on_click=add_user)
             with ui.card().classes("w-full"):
