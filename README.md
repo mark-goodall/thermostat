@@ -26,7 +26,7 @@ curl -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   http://localhost:8000/publish
 ```
 
-`time` is the board's local time in ISO 8601 and must include its UTC offset (`+00:00`, or `+01:00` in summer).
+`time` is the board's local time in ISO 8601 and must include its UTC offset (`+00:00`, or `+01:00` in summer). Each zone may also have `humidity` (% RH, firmware 0.8.1 and later); it is stored as `NULL` when it is missing or `null`.
 
 ### `GET /schedule`
 
@@ -50,10 +50,25 @@ Every logged-in user can do everything, including adding users. There's no way t
 ## Database
 
 - `readings(id, time, output_disabled)`: one row per publish.
-- `zone_readings(reading_id, time, name, temperature, setpoint, output)`: one row per zone.
+- `zone_readings(reading_id, time, name, temperature, setpoint, output, humidity)`: one row per zone. `humidity` is `NULL` for readings without it, including everything recorded before it was added.
 - `power_down(id, start_time, end_time)`: planned power-downs, indexed on `start_time`. Managed from `/power-down`.
 
 `time` is stored as text exactly as the board sent it, with its offset. Text order is not time order across a clock change, so convert to UTC when sorting or comparing: `ORDER BY unixepoch(time)`.
+
+### Migrations
+
+The schema version is kept in SQLite's `PRAGMA user_version` (currently 1). A new database is created at the current version. The server refuses to start on an older database and says to run:
+
+```sh
+uv run thermostat-migrate thermostat.db     # backs up to thermostat.db.bak-<date>-<time> first; --no-backup to skip
+```
+
+It applies each missing migration in its own transaction, so a failure leaves the database at the last version that completed, and running it again on an up-to-date database does nothing. Migrations are listed in `src/thermostat_backend/migrate.py`; version 1 adds `zone_readings.humidity`.
+
+The old server keeps working on a migrated database, so you can migrate first and then restart on the new code:
+
+1. `uv run thermostat-migrate thermostat.db` (the running server can stay up; it just leaves `humidity` empty)
+2. update the code and restart the server.
 
 ## Tests
 

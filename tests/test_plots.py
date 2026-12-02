@@ -13,9 +13,9 @@ def test_zone_readings_since_filters_and_orders_across_offsets(tmp_path):
     db = Database(tmp_path / "t.db")
     # Same instant as T0 written as 13:00+01:00, which sorts after 12:01+00:00 as text but is earlier.
     bst = T0.astimezone(timezone(timedelta(hours=1)))
-    db.record(T0 - timedelta(days=8), False, [("A", 1.0, 2.0, False)])  # too old
-    db.record(T0 + timedelta(minutes=1), False, [("A", 3.0, 2.0, True)])
-    db.record(bst, False, [("B", 4.0, 5.0, False), ("A", 2.0, 2.0, False)])
+    db.record(T0 - timedelta(days=8), False, [("A", 1.0, 2.0, None, False)])  # too old
+    db.record(T0 + timedelta(minutes=1), False, [("A", 3.0, 2.0, 50.0, True)])
+    db.record(bst, False, [("B", 4.0, 5.0, None, False), ("A", 2.0, 2.0, 55.0, False)])
 
     rows = db.zone_readings_since(T0 - timedelta(days=7))
     assert [(r[1], r[2], r[4]) for r in rows] == [("A", 2.0, False), ("B", 4.0, False), ("A", 3.0, True)]

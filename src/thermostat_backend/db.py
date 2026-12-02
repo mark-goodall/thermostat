@@ -3,6 +3,10 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from thermostat_backend.migrate import LATEST_VERSION, schema_version
+
+# The current schema, for new databases. Existing ones are brought up to date with
+# `thermostat-migrate` (see migrate.py); keep the two in step.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS readings (
     id              INTEGER PRIMARY KEY,
@@ -16,6 +20,7 @@ CREATE TABLE IF NOT EXISTS zone_readings (
     temperature REAL    NOT NULL,
     setpoint    REAL    NOT NULL,
     output      INTEGER NOT NULL,
+    humidity    REAL,              -- % RH; NULL if the sensor doesn't report it (schema version 1)
     PRIMARY KEY (reading_id, name)
 );
 CREATE INDEX IF NOT EXISTS readings_time ON readings(time);
@@ -29,16 +34,39 @@ CREATE INDEX IF NOT EXISTS power_down_start_time ON power_down(start_time);
 """
 
 
+class SchemaVersionError(RuntimeError):
+    pass
+
+
 class Database:
     def __init__(self, path: Path) -> None:
         # FastAPI runs sync endpoints in a thread pool, so share one connection behind a lock.
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.executescript(SCHEMA)
+        version = schema_version(self._conn)
+        if version is None:  # new, empty database
+            with self._conn:
+                self._conn.executescript(SCHEMA)
+                self._conn.execute(f"PRAGMA user_version = {LATEST_VERSION}")
+        elif version < LATEST_VERSION:
+            raise SchemaVersionError(
+                f"{path} has schema version {version}, this server needs {LATEST_VERSION}: "
+                f"run `thermostat-migrate {path}` first"
+            )
+        elif version > LATEST_VERSION:
+            raise SchemaVersionError(
+                f"{path} has schema version {version}, newer than this server's {LATEST_VERSION}"
+            )
         self._lock = threading.Lock()
 
-    def record(self, time: datetime, output_disabled: bool, zones: list[tuple[str, float, float, bool]]) -> int:
+    def record(
+        self,
+        time: datetime,
+        output_disabled: bool,
+        zones: list[tuple[str, float, float, float | None, bool]],
+    ) -> int:
+        """Store one publish; zones are (name, temperature, setpoint, humidity, output)."""
         time_text = time.isoformat()
         with self._lock, self._conn:
             cur = self._conn.execute(
@@ -47,8 +75,8 @@ class Database:
             )
             reading_id = cur.lastrowid
             self._conn.executemany(
-                "INSERT INTO zone_readings (reading_id, time, name, temperature, setpoint, output)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO zone_readings (reading_id, time, name, temperature, setpoint, humidity, output)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [(reading_id, time_text, *zone) for zone in zones],
             )
         return reading_id

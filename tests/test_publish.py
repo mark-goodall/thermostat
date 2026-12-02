@@ -40,6 +40,39 @@ def test_created_api_key_works_immediately(client, api_keys):
     assert r.status_code == 201
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # Captured from upstairs.local on firmware 0.8.1.
+        (
+            '{"thermostat":"upstairs","time":"2026-12-02T10:57:04+00:00","zones":[{"name":"Zone 1",'
+            '"temperature":17.8,"setpoint":20.0,"humidity":60.0,"output":true}],"output_disabled":false}',
+            60.0,
+        ),
+        # Firmware before 0.8.1 sends no humidity; a sensor without it sends null.
+        (
+            '{"time":"2026-12-02T10:38:47+00:00","zones":[{"name":"Zone 1","temperature":17.9,'
+            '"setpoint":20.0,"output":true}],"output_disabled":false}',
+            None,
+        ),
+        (
+            '{"time":"2026-12-02T10:38:47+00:00","zones":[{"name":"Zone 1","temperature":17.9,'
+            '"setpoint":20.0,"humidity":null,"output":true}],"output_disabled":false}',
+            None,
+        ),
+    ],
+)
+def test_publish_records_humidity(client, db_path, body, expected):
+    r = client.post(
+        "/publish",
+        content=body,
+        headers={"Authorization": "Bearer key-one", "Content-Type": "application/json"},
+    )
+    assert r.status_code == 201
+    row = sqlite3.connect(db_path).execute("SELECT name, humidity FROM zone_readings").fetchone()
+    assert row == ("Zone 1", expected)
+
+
 @pytest.mark.parametrize("key", ["key-one", "key-two"])
 def test_publish_records_reading(client, db_path, key):
     r = client.post("/publish", json=SAMPLE, headers={"Authorization": f"Bearer {key}"})

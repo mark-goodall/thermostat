@@ -5,6 +5,7 @@ import uvicorn
 
 from thermostat_backend.app import create_app
 from thermostat_backend.auth import ApiKeys, Users
+from thermostat_backend.db import SchemaVersionError
 from thermostat_backend.pages import setup_pages
 
 
@@ -35,6 +36,9 @@ def main() -> None:
     if not users.names():
         parser.error(f"no users in {args.users}; add one with: thermostat-add-user {args.users} <username>")
 
-    app = create_app(api_keys, args.db)
+    try:
+        app = create_app(api_keys, args.db)
+    except SchemaVersionError as e:
+        parser.exit(1, f"thermostat-backend: error: {e}\n")
     setup_pages(app, app.state.db, users, api_keys)
     uvicorn.run(app, host=args.host, port=args.port)

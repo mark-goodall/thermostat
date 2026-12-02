@@ -14,6 +14,7 @@ class Zone(BaseModel):
     name: str
     temperature: float
     setpoint: float
+    humidity: float | None = None  # % RH; null or absent if the sensor doesn't report it (firmware before 0.8.1)
     output: bool
 
 
@@ -53,7 +54,7 @@ def create_app(api_keys: ApiKeys, db_path: Path) -> FastAPI:
         reading_id = db.record(
             body.time,
             body.output_disabled,
-            [(z.name, z.temperature, z.setpoint, z.output) for z in body.zones],
+            [(z.name, z.temperature, z.setpoint, z.humidity, z.output) for z in body.zones],
         )
         return {"id": reading_id}
 
