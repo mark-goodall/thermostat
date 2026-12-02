@@ -49,6 +49,8 @@ pub struct SensorReading {
     pub addr: [u8; 6],
     /// Hundredths of a degree Celsius.
     pub temperature_cc: i32,
+    /// Hundredths of a percent relative humidity, if the sensor reports it.
+    pub humidity_cp: Option<u16>,
     /// Tenths of a degree Celsius.
     pub setpoint_dc: i16,
     /// Heating zone the sensor belongs to.
@@ -80,7 +82,10 @@ pub fn readings(table: &BleTable, selected: &[TempSensor], now_ms: u64) -> Readi
         let Some(dev) = table.get(&sel.addr) else {
             continue;
         };
-        let Some(t) = dev.sensor.and_then(|r| r.temperature_cc) else {
+        let Some(sensor) = dev.sensor else {
+            continue;
+        };
+        let Some(t) = sensor.temperature_cc else {
             continue;
         };
         if now_ms.saturating_sub(dev.sensor_ms) > READING_MAX_AGE_MS {
@@ -89,6 +94,7 @@ pub fn readings(table: &BleTable, selected: &[TempSensor], now_ms: u64) -> Readi
         let _ = out.push(SensorReading {
             addr: sel.addr,
             temperature_cc: t as i32,
+            humidity_cp: sensor.humidity_cp,
             setpoint_dc: sel.setpoint_dc,
             zone: sel.zone,
             scheduled: false,
@@ -539,6 +545,7 @@ mod tests {
         SensorReading {
             addr: [id; 6],
             temperature_cc: t_cc,
+            humidity_cp: None,
             setpoint_dc,
             zone,
             scheduled: false,
@@ -561,9 +568,14 @@ mod tests {
         t.observe([2; 6], 0, -50, &pvvx(2150), 1_000);
         t.observe([3; 6], 0, -50, &pvvx(3000), 1_000); // not selected
         let r = readings(&t, &[sel(1, 200), sel(2, 180)], 2_000);
+        // The adverts carry humidity 0x1388 = 50.00 %, which comes through with the temperature.
+        let humid = |r: SensorReading| SensorReading {
+            humidity_cp: Some(5000),
+            ..r
+        };
         assert_eq!(
             r.as_slice(),
-            &[reading(1, 2000, 200), reading(2, 2150, 180)]
+            &[humid(reading(1, 2000, 200)), humid(reading(2, 2150, 180))]
         );
         assert_eq!(average_dc(&r), Some(208));
         // Unknown or stale sensors are skipped.
@@ -573,7 +585,7 @@ mod tests {
             &[sel(1, 200), sel(2, 180), sel(9, 200)],
             1_001 + READING_MAX_AGE_MS,
         );
-        assert_eq!(r.as_slice(), &[reading(2, 2150, 180)]);
+        assert_eq!(r.as_slice(), &[humid(reading(2, 2150, 180))]);
         assert!(readings(&t, &[], 0).is_empty());
         assert_eq!(average_dc(&[]), None);
         assert_eq!(cc_to_dc(-255), -26);

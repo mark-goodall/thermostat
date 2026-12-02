@@ -342,14 +342,15 @@ pub fn parse_windows(body: &str, now: i64) -> Result<Windows, &'static str> {
 ///
 /// ```text
 /// {"thermostat":"upstairs","time":"2026-12-01T16:20:00+00:00","zones":[{"name":"Upstairs",
-///  "temperature":18.6,"setpoint":18.0,"output":false}],"output_disabled":false}
+///  "temperature":18.6,"setpoint":18.0,"humidity":54.0,"output":false}],"output_disabled":false}
 /// ```
 ///
 /// `time` is local time with its UTC offset (nothing is published until NTP
-/// has set the clock). A zone's temperature and setpoint are those of its sensor furthest
-/// below its setpoint (the one driving demand); `null` without a fresh
-/// reading. `output` is the zone's relay; `output_disabled` is true while the
-/// output is off by hand or by a schedule window.
+/// has set the clock). A zone's temperature, setpoint and humidity (% RH) are
+/// those of its sensor furthest below its setpoint (the one driving demand);
+/// `null` without a fresh reading, and humidity is also `null` if that sensor
+/// doesn't report it. `output` is the zone's relay; `output_disabled` is true
+/// while the output is off by hand or by a schedule window.
 pub fn publish_json(
     w: &mut impl Write,
     s: &Settings,
@@ -383,6 +384,10 @@ pub fn publish_json(
                 Tenths(r.setpoint_dc as i32)
             )?,
             None => w.write_str("\"temperature\":null,\"setpoint\":null,")?,
+        }
+        match lead.and_then(|r| r.humidity_cp) {
+            Some(h) => write!(w, "\"humidity\":{},", Tenths(h as i32 / 10))?,
+            None => w.write_str("\"humidity\":null,")?,
         }
         write!(w, "\"output\":{}}}", zs.heating)?;
     }
@@ -558,17 +563,18 @@ mod tests {
     fn publish_body() {
         let mut s = Settings::default(); // hostname "thermostat"
         s.zone_names[0] = crate::settings::ZoneName::try_from("Up\"stairs").unwrap();
-        let reading = |addr: u8, t: i32, sp: i16, zone: u8| SensorReading {
+        let reading = |addr: u8, t: i32, h: Option<u16>, sp: i16, zone: u8| SensorReading {
             addr: [addr; 6],
             temperature_cc: t,
+            humidity_cp: h,
             setpoint_dc: sp,
             zone,
             scheduled: false,
         };
         let readings: Readings = [
-            reading(1, 1860, 180, 0),
-            // Furthest below its setpoint in zone 0: reported.
-            reading(2, 1910, 200, 0),
+            reading(1, 1860, Some(6100), 180, 0),
+            // Furthest below its setpoint in zone 0: reported, humidity included.
+            reading(2, 1910, Some(5466), 200, 0),
         ]
         .into_iter()
         .collect();
@@ -584,7 +590,20 @@ mod tests {
         publish_json(&mut out, &s, &utc, &zones, &readings, false).unwrap();
         assert_eq!(
             out,
-            r#"{"thermostat":"thermostat","time":"2026-12-01T16:20:05+00:00","zones":[{"name":"Up\"stairs","temperature":19.1,"setpoint":20.0,"output":true},{"name":"Zone 2","temperature":null,"setpoint":null,"output":false}],"output_disabled":false}"#
+            r#"{"thermostat":"thermostat","time":"2026-12-01T16:20:05+00:00","zones":[{"name":"Up\"stairs","temperature":19.1,"setpoint":20.0,"humidity":54.6,"output":true},{"name":"Zone 2","temperature":null,"setpoint":null,"humidity":null,"output":false}],"output_disabled":false}"#
+        );
+        // A lead sensor that reports no humidity publishes null, not another sensor's value.
+        let no_humidity: Readings = [
+            reading(1, 1860, Some(6100), 180, 0),
+            reading(2, 1910, None, 200, 0),
+        ]
+        .into_iter()
+        .collect();
+        let mut out = std::string::String::new();
+        publish_json(&mut out, &s, &utc, &zones[..1], &no_humidity, false).unwrap();
+        assert!(
+            out.contains(r#""temperature":19.1,"setpoint":20.0,"humidity":null,"output":true"#),
+            "{out}"
         );
         // Local time with its offset: BST in summer, GMT in winter.
         let uk = crate::clock::TimeZone::parse("GMT0BST,M3.5.0/1,M10.5.0").unwrap();
