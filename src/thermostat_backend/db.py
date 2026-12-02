@@ -80,15 +80,20 @@ class Database:
         assert reading_id is not None  # always set after a successful INSERT
         return reading_id
 
-    def zone_readings_since(self, since: datetime) -> list[tuple[str, str, float, float, bool]]:
-        """(time, name, temperature, setpoint, output) for readings after `since`, oldest first."""
+    def zone_readings_since(self, since: datetime) -> list[tuple[str, str, float, float, bool, bool, float | None]]:
+        """(time, name, temperature, setpoint, output, output_disabled, humidity) for readings after `since`,
+        oldest first. output_disabled is the board's, from the publish the zone reading came in."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT time, name, temperature, setpoint, output FROM zone_readings"
-                " WHERE unixepoch(time) > unixepoch(?) ORDER BY unixepoch(time), name",
+                "SELECT z.time, z.name, z.temperature, z.setpoint, z.output, r.output_disabled, z.humidity"
+                " FROM zone_readings z JOIN readings r ON r.id = z.reading_id"
+                " WHERE unixepoch(z.time) > unixepoch(?) ORDER BY unixepoch(z.time), z.name",
                 (since.isoformat(),),
             ).fetchall()
-        return [(time, name, temperature, setpoint, bool(output)) for time, name, temperature, setpoint, output in rows]
+        return [
+            (time, name, temperature, setpoint, bool(output), bool(disabled), humidity)
+            for time, name, temperature, setpoint, output, disabled, humidity in rows
+        ]
 
     def power_downs_between(self, after: datetime, before: datetime, limit: int) -> list[tuple[str, str]]:
         """The first `limit` power-downs not ended by `after` and starting before `before` (so

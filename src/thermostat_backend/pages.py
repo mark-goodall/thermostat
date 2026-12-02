@@ -10,7 +10,7 @@ from nicegui import run, ui
 
 from thermostat_backend.auth import MIN_PASSWORD_LENGTH, ApiKeys, Users
 from thermostat_backend.db import Database
-from thermostat_backend.plots import FIGURE_KWARGS, draw_zone, group_by_zone, since
+from thermostat_backend.plots import FIGURE_KWARGS, draw_humidity, draw_zone, group_by_zone, has_humidity, since
 
 DISPLAY_FORMAT = "%a %d %b %Y %H:%M"
 HOME = "/power-down"  # where a login goes by default
@@ -79,12 +79,19 @@ def setup_pages(app: FastAPI, db: Database, users: Users, api_keys: ApiKeys) -> 
                 ui.label(title).classes("text-2xl")
                 start = end - window
                 shown = {name: since(series, start) for name, series in zones.items()}
-                shown = {name: series for name, series in shown.items() if series[0]}
+                shown = {name: series for name, series in shown.items() if series.times}
                 if not shown:
                     ui.label("No readings in this period.").classes("text-gray-500")
+                    continue
                 for name, series in shown.items():
                     with ui.matplotlib(**FIGURE_KWARGS).classes("w-full").figure as fig:
-                        draw_zone(fig, name, *series, start, end, step)
+                        draw_zone(fig, name, series, start, end, step)
+                # One plot of every zone's humidity, after the zones' own plots.
+                if any(has_humidity(series) for series in shown.values()):
+                    with ui.matplotlib(**FIGURE_KWARGS).classes("w-full").figure as fig:
+                        draw_humidity(fig, shown, start, end, step)
+                else:
+                    ui.label("No humidity readings in this period.").classes("text-gray-500")
 
     @ui.page("/login", title="Log in")
     def login_page(redirect_to: str = HOME) -> RedirectResponse | None:
