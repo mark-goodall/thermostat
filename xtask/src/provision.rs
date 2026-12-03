@@ -159,3 +159,85 @@ pub fn run(args: &Args) -> Result<()> {
     }
     Ok(())
 }
+
+/// `xtask provision-dashboard`: the dashboard's settings partition, written over USB.
+#[derive(clap::Args)]
+pub struct DashboardArgs {
+    /// Serial port; omit to only write the image file.
+    #[arg(long)]
+    port: Option<String>,
+    #[arg(long, env = "DASHBOARD_PASSWORD")]
+    admin_password: String,
+    #[arg(long, default_value = "dashboard")]
+    hostname: String,
+    /// WiFi network to join; omit to keep the device in setup-AP mode.
+    #[arg(long)]
+    ssid: Option<String>,
+    #[arg(long, env = "DASHBOARD_WIFI_PASSWORD", requires = "ssid")]
+    wifi_password: Option<String>,
+    /// Thermostat to show: its hostname (e.g. thermostat) or a.b.c.d[:port].
+    #[arg(long, default_value = "")]
+    thermostat: String,
+    /// The thermostat's admin password, used for Boost.
+    #[arg(long, env = "THERMOSTAT_PASSWORD", default_value = "")]
+    thermostat_password: String,
+}
+
+pub fn run_dashboard(args: &DashboardArgs) -> Result<()> {
+    use dashboard_core::settings::{self as ds, Settings as DashboardSettings};
+    use thermostat_core::store::RecordLog;
+
+    if args.admin_password.len() < 8 {
+        bail!("admin password must be at least 8 characters");
+    }
+    if !args.thermostat.is_empty() && ds::target(&args.thermostat).is_none() {
+        bail!("--thermostat must be a hostname or a.b.c.d[:port]");
+    }
+    fn text<const N: usize>(s: &str) -> Result<heapless::String<N>> {
+        heapless::String::try_from(s).map_err(|_| anyhow::anyhow!("{s:?} is longer than {N} bytes"))
+    }
+    let mut settings = DashboardSettings {
+        hostname: text(&args.hostname)?,
+        admin_hash: Some(PasswordHash::new(
+            &args.admin_password,
+            random_salt()?,
+            DEFAULT_ITERATIONS,
+        )),
+        thermostat: text(&args.thermostat)?,
+        thermostat_password: text(&args.thermostat_password)?,
+        ..DashboardSettings::default()
+    };
+    if let (Some(ssid), Some(pass)) = (&args.ssid, &args.wifi_password) {
+        if !(8..=63).contains(&pass.len()) {
+            bail!("WiFi password must be 8-63 characters");
+        }
+        settings.wifi_ssid = text(ssid)?;
+        settings.wifi_psk = Some(wpa_psk(pass, ssid));
+    }
+
+    let part = crate::layout::Layout::for_chip(crate::chip::Chip::Esp32s3).find("settings");
+    let mut flash = RamFlash(vec![0xFF; part.size as usize]);
+    let mut log =
+        RecordLog::load(&mut flash, ds::MAGIC, |_| true).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let mut buf = [0u8; ds::MAX_ENCODED];
+    let n = settings.encode(&mut buf);
+    log.save(&mut flash, &buf[..n])
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+    let out = crate::workspace_root().join("target/images/dashboard/settings.bin");
+    std::fs::create_dir_all(out.parent().unwrap())?;
+    std::fs::write(&out, &flash.0)?;
+    eprintln!("settings image: {}", out.display());
+    if let Some(port) = &args.port {
+        let status = Command::new("espflash")
+            .args(["write-bin", "--chip", "esp32s3", "--port", port])
+            .arg(format!("{:#x}", part.offset))
+            .arg(&out)
+            .status()
+            .context("running espflash")?;
+        if !status.success() {
+            bail!("espflash failed");
+        }
+    }
+    Ok(())
+}

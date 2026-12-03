@@ -1,6 +1,6 @@
 [package]
 name = "thermostat-bootloader"
-description = "Second-stage bootloader for the thermostat (embassy-boot-esp)"
+description = "Second-stage bootloader for the thermostat and the dashboard (embassy-boot-esp)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,12 @@ publish = false
 name = "thermostat-bootloader"
 test = false
 bench = false
+
+[features]
+# The thermostat's ESP32; the dashboard builds with --no-default-features --features esp32s3.
+default = ["esp32"]
+esp32 = ["embassy-boot-esp/esp32"]
+esp32s3 = ["embassy-boot-esp/esp32s3"]
 
 [dependencies]
 embassy-boot-esp = { workspace = true, features = ["bootloader"] }

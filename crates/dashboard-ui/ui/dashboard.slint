@@ -1,0 +1,191 @@
+// The dashboard's screen: one dial per thermostat zone, from Mark's prototype
+// (thermostat-dashboard-proto/ui/app-window.slint). 480x320 landscape.
+import { Button, VerticalBox } from "std-widgets.slint";
+
+component PieChartFill inherits Path {
+    in property <float> thickness;
+    in property <float> inner-radius;
+    in property <float> progress;
+    in property <float> start: 0;
+
+    viewbox-width: 100;
+    viewbox-height: 100;
+
+    MoveTo {
+        y: 50 - 50 * cos(-root.start * 360deg);
+        x: 50 - 50 * sin(-root.start * 360deg);
+    }
+
+    LineTo {
+        y: 50 - root.inner-radius * cos(-root.start * 360deg);
+        x: 50 - root.inner-radius * sin(-root.start * 360deg);
+    }
+
+    ArcTo {
+        radius-x: root.inner-radius;
+        radius-y: root.inner-radius;
+        y: 50 - root.inner-radius * cos(-(root.start + root.progress) * 360deg);
+        x: 50 - root.inner-radius * sin(-(root.start + root.progress) * 360deg);
+        sweep: root.progress > 0;
+        large-arc: root.progress > 0.5;
+    }
+
+    LineTo {
+        y: 50 - 50 * cos(-(root.start + root.progress) * 360deg);
+        x: 50 - 50 * sin(-(root.start + root.progress) * 360deg);
+    }
+
+    ArcTo {
+        radius-x: 50;
+        radius-y: 50;
+        y: 50 - 50 * cos(-root.start * 360deg);
+        x: 50 - 50 * sin(-root.start * 360deg);
+        sweep: root.progress < 0;
+        large-arc: root.progress > 0.5;
+    }
+
+    LineTo {
+        y: 50 - 50 * cos(-root.start * 360deg);
+        x: 50 - 50 * sin(-root.start * 360deg);
+    }
+}
+
+component Thermostat inherits VerticalBox {
+    in property <brush> brush <=> p.fill;
+    in property <brush> bg <=> back.fill;
+    in property <brush> sp <=> s.fill;
+    in property <float> thickness: 15;
+    in property <float> inner-radius: 50 - root.thickness;
+
+    in property <float> temperature: 20;
+    in property <float> set-point: 22;
+    // Without a fresh reading the arcs stay empty and the text shows "--".
+    in property <bool> has-reading: true;
+
+    in property <float> min-temperature: 10;
+    in property <float> max-temperature: 35;
+
+    in property <float> pie-start: 0.65;
+    in property <float> pie-max: 0.7;
+
+    in property <string> name: "Upstairs";
+    in property <string> temperature-text: "20.0°C";
+    in property <string> set-point-text: "22.0°C";
+    in property <string> text: "Idle";
+    in property <bool> boosting: false;
+
+    callback boost(bool);
+
+    function fraction(t: float) -> float {
+        max(0.0, min(root.pie-max, (t - root.min-temperature) * root.pie-max / (root.max-temperature - root.min-temperature)))
+    }
+
+    Text {
+        height: 20px;
+        horizontal-alignment: center;
+        text: root.name;
+    }
+
+    Rectangle {
+        back := PieChartFill {
+            width: 100%;
+            height: 100%;
+            thickness: root.thickness;
+            inner-radius: root.inner-radius;
+            start: root.pie-start;
+            progress: root.pie-max;
+        }
+
+        s := PieChartFill {
+            width: 100%;
+            height: 100%;
+            thickness: root.thickness + 10;
+            inner-radius: root.inner-radius - 10;
+            progress: root.has-reading ? root.fraction(root.set-point) : 0;
+            start: root.pie-start;
+        }
+
+        p := PieChartFill {
+            width: 100%;
+            height: 100%;
+            thickness: root.thickness;
+            inner-radius: root.inner-radius;
+            progress: root.has-reading ? root.fraction(root.temperature) : 0;
+            start: root.pie-start;
+        }
+
+        Text {
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: "\{root.temperature-text}\n\{root.set-point-text}\n\{root.text}";
+        }
+    }
+
+    Button {
+        height: 30px;
+        text: root.boosting ? "Cancel boost" : "Boost";
+        clicked => {
+            root.boost(!root.boosting);
+        }
+    }
+}
+
+export struct State {
+    // The zone's index on the thermostat, passed back with boost().
+    index: int,
+    name: string,
+    temperature: float,
+    set-point: float,
+    has-reading: bool,
+    temperature-text: string,
+    set-point-text: string,
+    // "Heating", "Idle" or "Boost 45 min".
+    state: string,
+    boosting: bool,
+}
+
+export component AppWindow inherits Window {
+    width: 480px;
+    height: 320px;
+
+    in property <[State]> thermostats: [];
+    // Which thermostat is shown and when it last replied, or why it can't be reached.
+    in property <string> status-text: "";
+
+    // Boost a zone (on) or cancel its boost (off).
+    callback boost(int, bool);
+
+    VerticalBox {
+        HorizontalLayout {
+            for thermostat in root.thermostats: Thermostat {
+                // Equal widths, whatever the text inside ("Cancel boost" is wider than "Boost"):
+                // no size from the content, and an equal share of the row.
+                min-width: 0px;
+                preferred-width: 0px;
+                horizontal-stretch: 1;
+                name: thermostat.name;
+                brush: @linear-gradient(0deg, #FF5C00, #FF3122);
+                bg: @linear-gradient(0deg, #333333, #333333);
+                sp: @linear-gradient(0deg, #666666, #666666);
+                temperature: thermostat.temperature;
+                set-point: thermostat.set-point;
+                has-reading: thermostat.has-reading;
+                temperature-text: thermostat.temperature-text;
+                set-point-text: thermostat.set-point-text;
+                text: thermostat.state;
+                boosting: thermostat.boosting;
+                boost(on) => {
+                    root.boost(thermostat.index, on);
+                }
+            }
+            preferred-height: 300px;
+        }
+
+        Text {
+            height: 16px;
+            horizontal-alignment: center;
+            font-size: 11px;
+            text: root.status-text;
+        }
+    }
+}

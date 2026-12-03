@@ -11,6 +11,9 @@ default = []
 std = ["sha2/std"]
 # Second-stage bootloader runtime (ESP32 ROM flash + MMU). Only builds for xtensa-esp32-none-elf.
 bootloader = ["dep:esp-rom-sys"]
+# The chip the bootloader runs on; exactly one, with `bootloader`.
+esp32 = ["esp-rom-sys?/esp32"]
+esp32s3 = ["esp-rom-sys?/esp32s3"]
 log = ["dep:log"]
 
 [dependencies]
@@ -20,7 +23,7 @@ embassy-embedded-hal = { workspace = true }
 embassy-sync = { workspace = true }
 sha2 = { workspace = true }
 log = { workspace = true, optional = true }
-esp-rom-sys = { version = "0.1.5", features = ["esp32"], optional = true }
+esp-rom-sys = { version = "0.1.5", optional = true }
 
 [dev-dependencies]
 embassy-boot-esp = { path = ".", features = ["std"] }

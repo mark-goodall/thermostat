@@ -1,0 +1,20 @@
+[package]
+name = "axs15231b"
+description = "AXS15231B QSPI LCD + touch driver for the JC3248W535 (vendored from axs15231b-esp-hal 0.5.2)"
+version = "0.5.2"
+edition = "2024"
+# Vendored from https://gitlab.com/omegastareu/axs15231b-esp-hal (crates.io axs15231b-esp-hal 0.5.2),
+# MIT OR Apache-2.0, to build against this workspace's esp-hal 1.2 (it pins ~1.1). See README.md.
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+esp-hal = { workspace = true, features = ["unstable"] }
+embedded-graphics-core = "0.4"
+embedded-hal = "1.0"
+embedded-hal-async = { version = "1.0", optional = true }
+
+[features]
+default = []
+esp32s3 = ["esp-hal/esp32s3"]
+async = ["dep:embedded-hal-async"]

@@ -30,6 +30,7 @@ pub const MMU_PAGE: u32 = 0x1_0000;
 
 /// Chip identifiers (matches the ESP-IDF image `chip_id` numbering).
 pub const CHIP_ESP32: u8 = 0;
+pub const CHIP_ESP32S3: u8 = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageError {
@@ -43,6 +44,9 @@ pub enum ImageError {
     Misaligned,
     /// A RAM segment targets memory the bootloader is not allowed to overwrite.
     BadLoadAddress,
+    /// Two flash segments need the same entry of a shared MMU table for different flash pages
+    /// (see [`MemoryMap::shared_mmu_mask`]).
+    MmuClash,
     TooLarge,
     HashMismatch,
     Flash,
@@ -156,6 +160,10 @@ impl Segment {
 pub struct MemoryMap {
     pub flash: &'static [(u32, u32)],
     pub ram: &'static [(u32, u32)],
+    /// For chips whose flash regions share one MMU table (the ESP32-S3), the mask that turns a
+    /// virtual address into its offset within the table's address space; `None` where each region
+    /// has its own entries (the ESP32).
+    pub shared_mmu_mask: Option<u32>,
 }
 
 /// ESP32 memory map. RAM ranges exclude the bootloader's own IRAM/DRAM, the
@@ -172,6 +180,28 @@ pub const ESP32: MemoryMap = MemoryMap {
         (0x3FF8_0000, 0x3FF8_2000), // RTC fast memory (data bus)
         (0x5000_0000, 0x5000_2000), // RTC slow memory
     ],
+    shared_mmu_mask: None,
+};
+
+/// ESP32-S3 memory map (from ESP-IDF's `soc.h` and esp32s3 `bootloader.ld`).
+///
+/// Flash is mapped through one 512-entry MMU table shared by the data bus (DROM, 0x3C00_0000) and
+/// the instruction bus (IROM, 0x4200_0000): entry `n` serves both `0x3C00_0000 + n·64K` and
+/// `0x4200_0000 + n·64K`. Apps may load RAM segments below the bootloader, which runs from IRAM
+/// 0x403C_B700.. and DRAM 0x3FCE_2700.. (ESP-IDF's `iram_loader_seg`/`dram_seg`). Internal SRAM is
+/// seen twice, as IRAM 0x4037_8000.. and DRAM 0x3FC8_8000..; the limits are the same memory.
+pub const ESP32S3: MemoryMap = MemoryMap {
+    flash: &[
+        (0x3C00_0000, 0x3E00_0000), // DROM
+        (0x4200_0000, 0x4400_0000), // IROM
+    ],
+    ram: &[
+        (0x4037_0000, 0x403C_B700), // SRAM0/1 as IRAM, up to the bootloader's code
+        (0x3FC8_8000, 0x3FCD_B700), // SRAM1/2 as DRAM, up to the same point
+        (0x600F_E000, 0x6010_0000), // RTC fast memory
+        (0x5000_0000, 0x5000_2000), // RTC slow memory
+    ],
+    shared_mmu_mask: Some(0x01FF_FFFF),
 };
 
 impl MemoryMap {
@@ -260,7 +290,41 @@ pub fn inspect(
             }
         }
     }
-    Ok(ImageInfo { header, segments })
+    let info = ImageInfo { header, segments };
+    if let Some(mask) = map.shared_mmu_mask {
+        check_shared_mmu(&info, mask)?;
+    }
+    Ok(info)
+}
+
+/// With one MMU table for every flash region, a table entry can map only one flash page: flash
+/// segments whose entries overlap must want the same image page for each shared entry.
+fn check_shared_mmu(info: &ImageInfo, mask: u32) -> Result<(), ImageError> {
+    // (first entry, last entry, image page mapped at entry 0 of the table)
+    let entries = |s: &Segment| {
+        let first = (s.vaddr & mask) / MMU_PAGE;
+        let last = ((s.vaddr + s.len.max(1) - 1) & mask) / MMU_PAGE;
+        let base = (s.offset / MMU_PAGE) as i64 - first as i64;
+        (first, last, base)
+    };
+    let flash: [Option<(u32, u32, i64)>; MAX_SEGMENTS] = core::array::from_fn(|i| {
+        info.segments()
+            .get(i)
+            .filter(|s| s.kind == SegmentKind::Flash)
+            .map(entries)
+    });
+    for (i, a) in flash.iter().enumerate() {
+        for b in &flash[i + 1..] {
+            if let (Some(a), Some(b)) = (a, b)
+                && a.0 <= b.1
+                && b.0 <= a.1
+                && a.2 != b.2
+            {
+                return Err(ImageError::MmuClash);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Hash the image through `read(offset, buf)` and compare against its trailer.

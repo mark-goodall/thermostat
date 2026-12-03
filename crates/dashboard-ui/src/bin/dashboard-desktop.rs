@@ -1,0 +1,246 @@
+//! The dashboard on a PC: the same screen as the device, fed from a real thermostat.
+//!
+//! ```text
+//! dashboard-desktop --thermostat HOST[:PORT] [--password PW] [--interval SECS] [--png FILE]
+//! ```
+//!
+//! Fetches `/api/status` every `--interval` seconds (default 60), and right after a boost. Boost
+//! needs the thermostat's admin password; without `--password` the button reports that instead.
+//! `--png FILE` fetches once, renders the screen to FILE at 480x320 and exits, with no window
+//! (the same software renderer and RGB565 pixels as the panel). With `--status-file F` it renders
+//! a saved `/api/status` body instead of fetching.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use dashboard_core::client;
+use dashboard_core::status::{self, Status};
+use dashboard_core::view::Failure;
+use dashboard_ui::{AppWindow, HEIGHT, WIDTH};
+use slint::ComponentHandle;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Args {
+    host: String,
+    password: Option<String>,
+    interval: Duration,
+    png: Option<String>,
+    /// Render this saved `/api/status` body instead of fetching (with --png).
+    status_file: Option<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = std::env::args().skip(1);
+    let (mut host, mut password, mut interval, mut png, mut status_file) =
+        (None, None, 60, None, None);
+    while let Some(a) = args.next() {
+        let mut value = || args.next().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--thermostat" => host = Some(value()?),
+            "--password" => password = Some(value()?),
+            "--interval" => {
+                interval = value()?
+                    .parse()
+                    .map_err(|_| "--interval needs whole seconds")?
+            }
+            "--png" => png = Some(value()?),
+            "--status-file" => status_file = Some(value()?),
+            _ => return Err(format!("unknown argument {a}")),
+        }
+    }
+    Ok(Args {
+        host: host.ok_or("--thermostat HOST[:PORT] is required")?,
+        password,
+        interval: Duration::from_secs(interval),
+        png,
+        status_file,
+    })
+}
+
+/// One request to the thermostat; returns the status code and body.
+fn exchange(host: &str, request: &[u8]) -> Result<(u16, Vec<u8>), Failure> {
+    let target = if host.contains(':') {
+        host.to_string()
+    } else {
+        format!("{host}:80")
+    };
+    let addr = target
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .ok_or(Failure::Unreachable)?;
+    let mut sock = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|_| Failure::Unreachable)?;
+    let _ = sock.set_read_timeout(Some(TIMEOUT));
+    sock.write_all(request).map_err(|_| Failure::Unreachable)?;
+    let mut reply = Vec::new();
+    sock.read_to_end(&mut reply)
+        .map_err(|_| Failure::Unreachable)?;
+    let (code, body) = client::parse_reply(&reply).ok_or(Failure::Unreachable)?;
+    Ok((code, body.to_vec()))
+}
+
+fn fetch_status(host: &str) -> Result<Status, Failure> {
+    let mut req = String::new();
+    client::status_request(&mut req, host).unwrap();
+    match exchange(host, req.as_bytes())? {
+        (200, body) => status::parse(&body).map_err(|_| Failure::BadStatus),
+        (code, _) => Err(Failure::Http(code)),
+    }
+}
+
+fn boost(host: &str, password: &str, zone: u8, on: bool) -> Result<(), Failure> {
+    let mut body = String::new();
+    client::boost_body(&mut body, zone, on).unwrap();
+    let mut req = String::new();
+    client::boost_head(&mut req, host, password, body.len()).unwrap();
+    req.push_str(&body);
+    match exchange(host, req.as_bytes())? {
+        (200, _) => Ok(()),
+        (code, _) => Err(Failure::Http(code)),
+    }
+}
+
+/// The last status read and the latest fetch's failure.
+#[derive(Default)]
+struct Shown {
+    last: Option<Status>,
+    failure: Option<Failure>,
+}
+
+impl Shown {
+    fn update(&mut self, fetched: Result<Status, Failure>) {
+        match fetched {
+            Ok(s) => (self.last, self.failure) = (Some(s), None),
+            Err(f) => self.failure = Some(f),
+        }
+    }
+}
+
+fn render_png(args: &Args, path: &str) -> Result<(), String> {
+    use slint::platform::software_renderer::{
+        MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel,
+    };
+
+    struct Headless(Rc<MinimalSoftwareWindow>);
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    window.set_size(slint::PhysicalSize::new(WIDTH, HEIGHT));
+    slint::platform::set_platform(Box::new(Headless(window.clone()))).map_err(|e| e.to_string())?;
+    let ui = AppWindow::new().map_err(|e| e.to_string())?;
+    let mut shown = Shown::default();
+    shown.update(match &args.status_file {
+        Some(path) => {
+            let body = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            status::parse(&body).map_err(|_| Failure::BadStatus)
+        }
+        None => fetch_status(&args.host),
+    });
+    dashboard_ui::show(&ui, &args.host, shown.last.as_ref(), shown.failure);
+    ui.show().map_err(|e| e.to_string())?;
+
+    let mut pixels = vec![Rgb565Pixel(0); (WIDTH * HEIGHT) as usize];
+    slint::platform::update_timers_and_animations();
+    window.draw_if_needed(|renderer| {
+        renderer.render(&mut pixels, WIDTH as usize);
+    });
+    // RGB565 to RGB888, as the panel would show it.
+    let rgb: Vec<u8> = pixels
+        .iter()
+        .flat_map(|p| {
+            let v = p.0;
+            let (r, g, b) = ((v >> 11) & 0x1F, (v >> 5) & 0x3F, v & 0x1F);
+            [
+                (r << 3 | r >> 2) as u8,
+                (g << 2 | g >> 4) as u8,
+                (b << 3 | b >> 2) as u8,
+            ]
+        })
+        .collect();
+    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), WIDTH, HEIGHT);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()
+        .and_then(|mut w| w.write_image_data(&rgb))
+        .map_err(|e| e.to_string())?;
+    match shown.failure {
+        None => Ok(()),
+        Some(f) => Err(format!("rendered, but the status fetch failed: {f:?}")),
+    }
+}
+
+fn run_window(args: Args) -> Result<(), String> {
+    let ui = AppWindow::new().map_err(|e| e.to_string())?;
+    dashboard_ui::show(&ui, &args.host, None, None);
+
+    // A message makes the poller fetch at once (after a boost) instead of waiting for the interval.
+    let (refresh, wake) = mpsc::channel::<()>();
+    {
+        let (weak, host, interval) = (ui.as_weak(), args.host.clone(), args.interval);
+        std::thread::spawn(move || {
+            let mut shown = Shown::default();
+            loop {
+                shown.update(fetch_status(&host));
+                let (last, failure, host) = (shown.last.clone(), shown.failure, host.clone());
+                let weak = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        dashboard_ui::show(&ui, &host, last.as_ref(), failure);
+                    }
+                });
+                if let Err(mpsc::RecvTimeoutError::Disconnected) = wake.recv_timeout(interval) {
+                    return;
+                }
+            }
+        });
+    }
+
+    let (weak, host, password) = (ui.as_weak(), args.host.clone(), args.password.clone());
+    ui.on_boost(move |zone, on| {
+        let Some(password) = password.clone() else {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_status_text("Boost needs the thermostat password (--password)".into());
+            }
+            return;
+        };
+        let (host, refresh, weak) = (host.clone(), refresh.clone(), weak.clone());
+        std::thread::spawn(move || {
+            let result = boost(&host, &password, zone as u8, on);
+            if let Err(f) = result {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_status_text(format!("Boost failed: {f:?}").into());
+                    }
+                });
+            }
+            let _ = refresh.send(());
+        });
+    });
+    ui.run().map_err(|e| e.to_string())
+}
+
+fn main() -> ExitCode {
+    let result = parse_args().and_then(|args| match args.png.clone() {
+        Some(path) => render_png(&args, &path),
+        None => run_window(args),
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("dashboard-desktop: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

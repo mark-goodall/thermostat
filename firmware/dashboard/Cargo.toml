@@ -1,0 +1,44 @@
+[package]
+name = "dashboard-firmware"
+description = "ESP32-S3 touch-display dashboard for the thermostat (JC3248W535)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "dashboard-firmware"
+test = false
+bench = false
+
+[dependencies]
+dashboard-core = { workspace = true }
+dashboard-ui = { path = "../../crates/dashboard-ui", features = ["mcu"] }
+axs15231b = { path = "../../crates/axs15231b", features = ["esp32s3"] }
+thermostat-core = { workspace = true }
+embassy-boot-esp = { workspace = true }
+
+esp-hal = { workspace = true, features = ["esp32s3", "log-04", "unstable"] }
+esp-rtos = { workspace = true, features = ["embassy", "esp-alloc", "esp32s3", "log-04", "esp-radio"] }
+esp-radio = { workspace = true, features = ["esp-alloc", "esp32s3", "log-04", "unstable", "wifi"] }
+esp-alloc = { workspace = true, features = ["esp32s3", "internal-heap-stats"] }
+esp-println = { workspace = true, features = ["esp32s3", "log-04"] }
+esp-storage = { workspace = true, features = ["esp32s3", "embedded-storage"] }
+
+embassy-executor = { workspace = true, features = ["log"] }
+embassy-time = { workspace = true, features = ["log"] }
+embassy-net = { workspace = true, features = ["dhcpv4", "dhcpv4-hostname", "log", "medium-ethernet", "tcp", "udp", "proto-ipv4", "multicast", "dns"] }
+embassy-sync = { workspace = true }
+embassy-futures = { workspace = true }
+embassy-embedded-hal = { workspace = true }
+embassy-boot = { workspace = true }
+embedded-io-async = { workspace = true }
+embedded-storage = { workspace = true }
+edge-mdns = { workspace = true }
+edge-nal = { workspace = true }
+edge-nal-embassy = { workspace = true }
+heapless = { workspace = true }
+static_cell = { workspace = true }
+critical-section = "1.2"
+smoltcp = { version = "0.13", default-features = false, features = ["auto-icmp-echo-reply"] }
+log = { workspace = true }

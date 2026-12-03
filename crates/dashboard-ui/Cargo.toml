@@ -1,0 +1,26 @@
+[package]
+name = "dashboard-ui"
+description = "The dashboard's Slint UI, shared by the ESP32-S3 firmware and a desktop build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# The ESP32-S3: no_std, Slint's software renderer, no threads.
+mcu = ["slint/unsafe-single-threaded", "slint/libm"]
+# A desktop window (and --png rendering) fed from a real thermostat, for working on the UI.
+desktop = ["slint/std", "slint/backend-winit", "dashboard-core/std", "dep:png"]
+
+[dependencies]
+dashboard-core = { workspace = true }
+# Software renderer on both, so the desktop build draws exactly what the panel shows.
+slint = { version = "1.19", default-features = false, features = ["compat-1-2", "renderer-software", "software-renderer-path"] }
+png = { version = "0.18", optional = true }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[[bin]]
+name = "dashboard-desktop"
+required-features = ["desktop"]

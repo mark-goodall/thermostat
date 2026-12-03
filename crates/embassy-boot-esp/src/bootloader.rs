@@ -1,9 +1,10 @@
-//! ESP32 second-stage bootloader runtime.
+//! Second-stage bootloader runtime for the ESP32 and ESP32-S3 (feature `esp32` or `esp32s3`).
 //!
-//! Runs from IRAM/DRAM regions that the application never loads into
-//! (0x4007_8000 and 0x3FFF_0000, the same ones ESP-IDF's bootloader uses) on
-//! the ROM's stack. It uses only mask-ROM routines (plus the ROM patches
-//! shipped in `esp-rom-sys`) for flash, cache and UART, so it needs no HAL.
+//! Runs from IRAM/DRAM regions that the application never loads into (the same
+//! ones ESP-IDF's bootloader uses) on the ROM's stack. It uses only mask-ROM
+//! routines (plus the ROM patches shipped in `esp-rom-sys`) for flash, cache
+//! and UART, so it needs no HAL. The chip-specific parts (watchdogs, flash
+//! size, cache/MMU set-up and the jump to the app) are in [`chip`].
 
 use core::cell::RefCell;
 use core::fmt::{self, Write};
@@ -19,29 +20,25 @@ use esp_rom_sys::rom::spiflash::{
 };
 
 use crate::boot;
-use crate::image::{CHIP_ESP32, ESP32, ImageInfo, MMU_PAGE, SegmentKind};
+use crate::image::{ImageInfo, MMU_PAGE, SegmentKind};
 use crate::partition::{self, BootPartitions};
 
+#[cfg(all(feature = "esp32", feature = "esp32s3"))]
+compile_error!("embassy-boot-esp: enable only one of the `esp32` and `esp32s3` features");
+#[cfg(not(any(feature = "esp32", feature = "esp32s3")))]
+compile_error!(
+    "embassy-boot-esp: the `bootloader` feature needs a chip feature, `esp32` or `esp32s3`"
+);
+
+// ROM routines with the same name and behaviour on both chips.
 unsafe extern "C" {
-    fn Cache_Read_Disable_rom(cpu: u32);
-    fn Cache_Flush_rom(cpu: u32);
-    fn Cache_Read_Enable_rom(cpu: u32);
-    fn cache_flash_mmu_set_rom(
-        cpu: u32,
-        pid: u32,
-        vaddr: u32,
-        paddr: u32,
-        psize: u32,
-        num: u32,
-    ) -> u32;
-    fn mmu_init(cpu: u32);
     fn uart_tx_one_char(c: u8) -> i32;
     fn uart_tx_flush(uart: u8);
     fn software_reset() -> !;
     fn ets_delay_us(us: u32);
-    static mut g_rom_flashchip: RomFlashChip;
 }
 
+/// The ROM's description of the SPI flash chip (`esp_rom_spiflash_chip_t`).
 #[repr(C)]
 struct RomFlashChip {
     device_id: u32,
@@ -168,19 +165,262 @@ fn reg_clear_bits(addr: u32, bits: u32) {
     }
 }
 
-/// The ROM arms the RTC and TIMG0 watchdogs in "flash boot" mode. A swap can
-/// take tens of seconds, so turn them off; the application configures its own.
-fn disable_watchdogs() {
-    const KEY: u32 = 0x50D8_3AA1;
-    for timg in [0x3FF5_F000, 0x3FF6_0000] {
-        reg_write(timg + 0x64, KEY); // WDTWPROTECT
-        reg_write(timg + 0x48, 0); // WDTCONFIG0
-        reg_write(timg + 0x64, 0);
+#[allow(dead_code)] // only the ESP32-S3 sets bits
+fn reg_set_bits(addr: u32, bits: u32) {
+    unsafe {
+        core::ptr::write_volatile(
+            addr as *mut u32,
+            core::ptr::read_volatile(addr as *const u32) | bits,
+        )
     }
-    const RTC_CNTL: u32 = 0x3FF4_8000;
-    reg_write(RTC_CNTL + 0xA4, KEY);
-    reg_write(RTC_CNTL + 0x8C, 0);
-    reg_write(RTC_CNTL + 0xA4, 0);
+}
+
+/// Write key for the timer-group and RTC watchdog protect registers (both chips).
+const WDT_KEY: u32 = 0x50D8_3AA1;
+
+#[cfg(feature = "esp32")]
+mod chip {
+    //! ESP32: per-CPU cache MMUs set up through the ROM's `cache_flash_mmu_set`.
+
+    use super::*;
+    use crate::image::{CHIP_ESP32, ESP32, MemoryMap};
+
+    pub const CHIP: u8 = CHIP_ESP32;
+    pub const MAP: &MemoryMap = &ESP32;
+
+    unsafe extern "C" {
+        fn Cache_Read_Disable_rom(cpu: u32);
+        fn Cache_Flush_rom(cpu: u32);
+        fn Cache_Read_Enable_rom(cpu: u32);
+        fn cache_flash_mmu_set_rom(
+            cpu: u32,
+            pid: u32,
+            vaddr: u32,
+            paddr: u32,
+            psize: u32,
+            num: u32,
+        ) -> u32;
+        fn mmu_init(cpu: u32);
+        static mut g_rom_flashchip: RomFlashChip;
+    }
+
+    /// The ROM arms the RTC and TIMG0 watchdogs in "flash boot" mode. A swap can
+    /// take tens of seconds, so turn them off; the application configures its own.
+    pub fn disable_watchdogs() {
+        for timg in [0x3FF5_F000, 0x3FF6_0000] {
+            reg_write(timg + 0x64, WDT_KEY); // WDTWPROTECT
+            reg_write(timg + 0x48, 0); // WDTCONFIG0
+            reg_write(timg + 0x64, 0);
+        }
+        const RTC_CNTL: u32 = 0x3FF4_8000;
+        reg_write(RTC_CNTL + 0xA4, WDT_KEY);
+        reg_write(RTC_CNTL + 0x8C, 0);
+        reg_write(RTC_CNTL + 0xA4, 0);
+    }
+
+    /// Tell the ROM flash routines how big the chip is (they refuse addresses beyond it).
+    pub unsafe fn set_flash_size(size: u32) {
+        unsafe { (*(&raw mut g_rom_flashchip)).chip_size = size };
+    }
+
+    /// Map flash segments, copy RAM segments and jump to the entry point.
+    ///
+    /// # Safety
+    /// `info` must describe a validated image located at flash `base`.
+    pub unsafe fn start(info: &ImageInfo, base: u32) -> ! {
+        unsafe {
+            for cpu in 0..2 {
+                Cache_Read_Disable_rom(cpu);
+                Cache_Flush_rom(cpu);
+                mmu_init(cpu);
+            }
+            for seg in info.segments() {
+                let paddr = base + seg.offset;
+                match seg.kind {
+                    SegmentKind::Flash => {
+                        let vstart = seg.vaddr & !(MMU_PAGE - 1);
+                        let pstart = paddr & !(MMU_PAGE - 1);
+                        let pages = ((seg.vaddr % MMU_PAGE) + seg.len).div_ceil(MMU_PAGE);
+                        for cpu in 0..2 {
+                            let rc = cache_flash_mmu_set_rom(cpu, 0, vstart, pstart, 64, pages);
+                            if rc != 0 {
+                                println!("mmu map {:#x} failed: {}", vstart, rc);
+                                halt("mmu");
+                            }
+                        }
+                    }
+                    SegmentKind::Ram => load_ram(paddr, seg.vaddr, seg.len),
+                }
+            }
+            // Unmask the cache regions the app uses: IRAM0 (bit 0), DRAM1 (bit 3), DROM0 (bit 4).
+            const MASK: u32 = (1 << 0) | (1 << 3) | (1 << 4);
+            reg_clear_bits(0x3FF0_0044, MASK); // DPORT_PRO_CACHE_CTRL1
+            reg_clear_bits(0x3FF0_005C, MASK); // DPORT_APP_CACHE_CTRL1
+            // Only the PRO CPU cache: the APP CPU cache memory overlaps our own IRAM.
+            Cache_Read_Enable_rom(0);
+            jump(info.header.entry)
+        }
+    }
+
+    /// Where to write a RAM segment: IRAM and DRAM addresses are both written directly.
+    pub fn write_address(vaddr: u32) -> u32 {
+        vaddr
+    }
+}
+
+#[cfg(feature = "esp32s3")]
+mod chip {
+    //! ESP32-S3: one 512-entry MMU table for both flash buses, written directly; the sequence is
+    //! ESP-IDF's `set_cache_and_start_app` (v5.4, bootloader_utility.c) with its HAL inlined.
+
+    use super::*;
+    use crate::image::{CHIP_ESP32S3, ESP32S3, MemoryMap};
+
+    pub const CHIP: u8 = CHIP_ESP32S3;
+    pub const MAP: &MemoryMap = &ESP32S3;
+
+    unsafe extern "C" {
+        /// Both return the cache's autoload setting, which the enable call takes back.
+        fn Cache_Disable_ICache() -> u32;
+        fn Cache_Disable_DCache() -> u32;
+        fn Cache_Enable_ICache(autoload: u32);
+        fn Cache_Enable_DCache(autoload: u32);
+        fn Cache_Invalidate_ICache_All();
+        fn Cache_Invalidate_DCache_All();
+        /// Points at the ROM's flash state, which starts with its `esp_rom_spiflash_chip_t`.
+        static mut rom_spiflash_legacy_data: *mut RomFlashChip;
+    }
+
+    const MMU_TABLE: u32 = 0x600C_5000; // DR_REG_MMU_TABLE
+    const MMU_ENTRIES: u32 = 512;
+    const MMU_INVALID: u32 = 1 << 14; // entry value: not mapped (flash pages are 0 | page number)
+    const MMU_VADDR_MASK: u32 = 0x01FF_FFFF;
+    const EXTMEM: u32 = 0x600C_4000;
+    const DCACHE_CTRL1: u32 = EXTMEM + 0x04; // bits 0/1 shut core 0/1's data bus
+    const ICACHE_CTRL1: u32 = EXTMEM + 0x64; // bits 0/1 shut core 0/1's instruction bus
+    const IROM: (u32, u32) = (0x4200_0000, 0x4400_0000);
+
+    /// The ROM arms the RTC watchdog and TIMG0's in "flash boot" mode, and the super watchdog
+    /// (SWD) always runs. A swap can take tens of seconds, so turn the first two off and let the
+    /// SWD feed itself, as ESP-IDF's bootloader does; the application configures its own.
+    pub fn disable_watchdogs() {
+        for timg in [0x6001_F000, 0x6002_0000] {
+            reg_write(timg + 0x64, WDT_KEY); // TIMG_WDTWPROTECT
+            reg_write(timg + 0x48, 0); // TIMG_WDTCONFIG0
+            reg_write(timg + 0x64, 0);
+        }
+        const RTC_CNTL: u32 = 0x6000_8000;
+        reg_write(RTC_CNTL + 0xB0, WDT_KEY); // RTC_CNTL_WDTWPROTECT
+        reg_write(RTC_CNTL + 0x98, 0); // RTC_CNTL_WDTCONFIG0
+        reg_write(RTC_CNTL + 0xB0, 0);
+        const SWD_KEY: u32 = 0x8F1D_312A;
+        reg_write(RTC_CNTL + 0xB8, SWD_KEY); // RTC_CNTL_SWD_WPROTECT
+        reg_set_bits(RTC_CNTL + 0xB4, 1 << 31); // RTC_CNTL_SWD_CONF: SWD_AUTO_FEED_EN
+        reg_write(RTC_CNTL + 0xB8, 0);
+    }
+
+    /// Tell the ROM flash routines how big the chip is (they refuse addresses beyond it).
+    pub unsafe fn set_flash_size(size: u32) {
+        unsafe { (*rom_spiflash_legacy_data).chip_size = size };
+    }
+
+    fn mmu_entry(index: u32) -> *mut u32 {
+        (MMU_TABLE + index * 4) as *mut u32
+    }
+
+    /// Map flash segments, copy RAM segments and jump to the entry point.
+    ///
+    /// # Safety
+    /// `info` must describe a validated image located at flash `base`.
+    pub unsafe fn start(info: &ImageInfo, base: u32) -> ! {
+        unsafe {
+            let i_autoload = Cache_Disable_ICache();
+            let d_autoload = Cache_Disable_DCache();
+            for i in 0..MMU_ENTRIES {
+                mmu_entry(i).write_volatile(MMU_INVALID);
+            }
+            for seg in info.segments() {
+                let paddr = base + seg.offset;
+                match seg.kind {
+                    SegmentKind::Flash => {
+                        let first = (seg.vaddr & MMU_VADDR_MASK) / MMU_PAGE;
+                        let pages = ((seg.vaddr % MMU_PAGE) + seg.len).div_ceil(MMU_PAGE);
+                        let page = paddr / MMU_PAGE;
+                        for n in 0..pages {
+                            let entry = mmu_entry(first + n);
+                            let old = entry.read_volatile();
+                            // inspect() rules this out; never silently remap a page in use.
+                            if old & MMU_INVALID == 0 && old != page + n {
+                                println!("mmu entry {} already maps page {:#x}", first + n, old);
+                                halt("mmu");
+                            }
+                            entry.write_volatile(page + n);
+                        }
+                        // Open the bus the segment is on, for both cores.
+                        let bus = if seg.vaddr >= IROM.0 && seg.vaddr < IROM.1 {
+                            ICACHE_CTRL1
+                        } else {
+                            DCACHE_CTRL1
+                        };
+                        reg_clear_bits(bus, 0b11);
+                    }
+                    SegmentKind::Ram => load_ram(paddr, seg.vaddr, seg.len),
+                }
+            }
+            Cache_Enable_ICache(i_autoload);
+            Cache_Enable_DCache(d_autoload);
+            // Nothing the ROM cached from flash may be served for the new mapping.
+            Cache_Invalidate_ICache_All();
+            Cache_Invalidate_DCache_All();
+            // The ROM's flash reads leave SPI1 in user mode with dummy cycles on (USER.USR_DUMMY).
+            // The hardware read-ID command honours them and loses the ID's first 4 bits, so
+            // esp-storage, which sizes the flash that way, saw 0 bytes (read 0x860184 for
+            // 0x184068). Turn them off; the ROM's read/write routines set their own each call.
+            const SPI1_USER: u32 = 0x6000_2018;
+            reg_clear_bits(SPI1_USER, 1 << 29);
+            jump(info.header.entry)
+        }
+    }
+
+    /// Where to write a RAM segment. IRAM only takes 32-bit stores, and the ROM's flash read may
+    /// store bytes, so IRAM segments are written through internal SRAM's DRAM alias where it has
+    /// one (IRAM 0x4037_8000.. is DRAM 0x3FC8_8000..); RTC memory is written directly.
+    pub fn write_address(vaddr: u32) -> u32 {
+        const IRAM_ALIAS: (u32, u32) = (0x4037_8000, 0x403E_0000);
+        const IRAM_TO_DRAM: u32 = 0x4037_8000 - 0x3FC8_8000;
+        if vaddr >= IRAM_ALIAS.0 && vaddr < IRAM_ALIAS.1 {
+            vaddr - IRAM_TO_DRAM
+        } else {
+            vaddr
+        }
+    }
+}
+
+/// Copy a RAM segment from flash.
+///
+/// # Safety
+/// `vaddr..vaddr + len` must be RAM the image may load into (checked by `inspect()`).
+unsafe fn load_ram(paddr: u32, vaddr: u32, len: u32) {
+    // inspect() guarantees word alignment and an allowed range.
+    let rc = unsafe { esp_rom_spiflash_read(paddr, chip::write_address(vaddr) as *mut u32, len) };
+    if rc != 0 {
+        halt("flash read failed while loading");
+    }
+}
+
+/// Hand over to the application with the FPU (coprocessor 0) enabled, as ESP-IDF's bootloader
+/// does: esp-hal's interrupt entry saves FPU state and takes a Coprocessor0Disabled exception
+/// otherwise.
+///
+/// # Safety
+/// The application must be loaded and mapped, with `entry` its entry point.
+unsafe fn jump(entry: u32) -> ! {
+    unsafe {
+        uart_tx_flush(0);
+        core::arch::asm!("wsr.cpenable {0}", "rsync", in(reg) 1u32);
+        let entry: extern "C" fn() -> ! = core::mem::transmute(entry as usize);
+        entry()
+    }
 }
 
 #[repr(align(32))]
@@ -190,10 +430,9 @@ static mut TABLE: [u8; partition::TABLE_LEN] = [0; partition::TABLE_LEN];
 
 /// Prepare and start the application. Never returns.
 pub fn run(config: Config) -> ! {
-    disable_watchdogs();
+    chip::disable_watchdogs();
     unsafe {
-        let chip = &raw mut g_rom_flashchip;
-        (*chip).chip_size = config.flash_size;
+        chip::set_flash_size(config.flash_size);
         esp_rom_spiflash_unlock();
     }
     println!("\nembassy-boot-esp {}", env!("CARGO_PKG_VERSION"));
@@ -232,8 +471,8 @@ pub fn run(config: Config) -> ! {
         &flash,
         &parts,
         scratch,
-        CHIP_ESP32,
-        &ESP32,
+        chip::CHIP,
+        chip::MAP,
         config.always_verify,
     ) {
         Ok(p) => p,
@@ -253,7 +492,7 @@ pub fn run(config: Config) -> ! {
                 info.header.version_str(),
                 info.header.entry
             );
-            unsafe { start(&info, parts.active.offset) }
+            unsafe { chip::start(&info, parts.active.offset) }
         }
         Err(e) => {
             println!("state: {}, active image invalid: {:?}", state, e);
@@ -267,59 +506,6 @@ pub fn run(config: Config) -> ! {
             }
             halt("no bootable image; flash one over serial")
         }
-    }
-}
-
-/// Map flash segments, copy RAM segments and jump to the entry point.
-///
-/// # Safety
-/// `info` must describe a validated image located at flash `base`.
-unsafe fn start(info: &ImageInfo, base: u32) -> ! {
-    unsafe {
-        for cpu in 0..2 {
-            Cache_Read_Disable_rom(cpu);
-            Cache_Flush_rom(cpu);
-            mmu_init(cpu);
-        }
-        for seg in info.segments() {
-            let paddr = base + seg.offset;
-            match seg.kind {
-                SegmentKind::Flash => {
-                    let vstart = seg.vaddr & !(MMU_PAGE - 1);
-                    let pstart = paddr & !(MMU_PAGE - 1);
-                    let pages = ((seg.vaddr % MMU_PAGE) + seg.len).div_ceil(MMU_PAGE);
-                    for cpu in 0..2 {
-                        let rc = cache_flash_mmu_set_rom(cpu, 0, vstart, pstart, 64, pages);
-                        if rc != 0 {
-                            println!("mmu map {:#x} failed: {}", vstart, rc);
-                            halt("mmu");
-                        }
-                    }
-                }
-                SegmentKind::Ram => {
-                    // inspect() guarantees word alignment and an allowed range.
-                    let rc = esp_rom_spiflash_read(paddr, seg.vaddr as *mut u32, seg.len);
-                    if rc != 0 {
-                        halt("flash read failed while loading");
-                    }
-                }
-            }
-        }
-        // Unmask the cache regions the app uses: IRAM0 (bit 0), DRAM1 (bit 3), DROM0 (bit 4).
-        const MASK: u32 = (1 << 0) | (1 << 3) | (1 << 4);
-        reg_clear_bits(0x3FF0_0044, MASK); // DPORT_PRO_CACHE_CTRL1
-        reg_clear_bits(0x3FF0_005C, MASK); // DPORT_APP_CACHE_CTRL1
-        // Only the PRO CPU cache: the APP CPU cache memory overlaps our own IRAM.
-        Cache_Read_Enable_rom(0);
-        uart_tx_flush(0);
-
-        // Hand over with the FPU (coprocessor 0) enabled, as ESP-IDF's
-        // bootloader does. esp-hal's interrupt entry saves FPU state and
-        // takes a Coprocessor0Disabled exception otherwise.
-        core::arch::asm!("wsr.cpenable {0}", "rsync", in(reg) 1u32);
-
-        let entry: extern "C" fn() -> ! = core::mem::transmute(info.header.entry as usize);
-        entry()
     }
 }
 

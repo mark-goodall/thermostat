@@ -1,0 +1,208 @@
+//! Dashboard firmware for the JC3248W535 (ESP32-S3, 16 MB flash, 8 MB PSRAM).
+//!
+//! Shows a thermostat's zones (from its `/api/status`, read every minute) on the touch screen, and
+//! boosts a zone from its Boost button. Settings (WiFi, which thermostat, passwords) are on the web
+//! UI; updates go over HTTP like the thermostat's.
+//!
+//! Boot flow: the embassy-boot-esp bootloader has already swapped in any staged update. If this
+//! image runs on trial, it confirms itself once the network has been up for 10 s; if it crashes or
+//! hangs first, the watchdog resets the chip and the bootloader rolls back to the previous image.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod device;
+mod fetch;
+mod mdns;
+mod net;
+mod screen;
+mod web;
+
+use core::cell::RefCell;
+
+use dashboard_core::settings::{self, Settings};
+use dashboard_ui::slint::ComponentHandle;
+use embassy_boot_esp::partition::{self, BootPartitions};
+use embassy_embedded_hal::flash::partition::BlockingPartition;
+use embassy_executor::Spawner;
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_time::{Duration, Instant, Timer};
+use esp_hal::clock::CpuClock;
+use esp_hal::timer::timg::{MwdtStage, TimerGroup};
+use esp_storage::FlashStorage;
+use static_cell::StaticCell;
+use thermostat_core::platform::BootState;
+use thermostat_core::settings::{SETTINGS_SUBTYPE, SETTINGS_TYPE};
+use thermostat_core::store::RecordLog;
+
+use device::{Device, Flash, Handle, Shared, VERSION};
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    esp_println::println!("\n!! panic: {info}\n!! resetting");
+    esp_hal::system::software_reset()
+}
+
+/// A trial image confirms itself after the network has been up this long.
+const CONFIRM_AFTER: Duration = Duration::from_secs(10);
+const WATCHDOG_TIMEOUT: esp_hal::time::Duration = esp_hal::time::Duration::from_secs(15);
+
+#[esp_rtos::main]
+async fn main(spawner: Spawner) -> ! {
+    esp_println::logger::init_logger_from_env();
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    esp_alloc::heap_allocator!(size: 96 * 1024);
+    // Octal or quad PSRAM, detected; its whole size becomes a second heap region.
+    esp_alloc::psram_allocator!(peripherals.PSRAM, esp_hal::psram);
+
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+    let mut wdt = timg0.wdt;
+    wdt.set_timeout(MwdtStage::Stage0, WATCHDOG_TIMEOUT);
+    wdt.enable();
+    log::info!("dashboard {VERSION} starting");
+
+    static FLASH: StaticCell<Flash> = StaticCell::new();
+    let flash: &'static Flash = FLASH.init(Mutex::new(RefCell::new(FlashStorage::new(
+        peripherals.FLASH,
+    ))));
+    let mut table = [0u8; partition::TABLE_LEN];
+    flash
+        .lock(|f| partition::read_table(&mut *f.borrow_mut(), &mut table))
+        .expect("read partition table");
+    let parts = BootPartitions::from_table(&table).expect("boot partitions");
+    let settings_part =
+        partition::find(&table, SETTINGS_TYPE, SETTINGS_SUBTYPE).expect("settings partition");
+
+    let mut settings_flash =
+        BlockingPartition::new(flash, settings_part.offset, settings_part.size);
+    let mut loaded = None;
+    let store = RecordLog::load(
+        &mut settings_flash,
+        settings::MAGIC,
+        |p| match Settings::decode(p) {
+            Ok(s) => {
+                loaded = Some(s);
+                true
+            }
+            Err(_) => false,
+        },
+    )
+    .expect("settings partition");
+    let settings = match loaded {
+        Some(s) => {
+            log::info!(
+                "settings: name '{}', wifi '{}', thermostat '{}'",
+                s.hostname,
+                s.wifi_ssid,
+                s.thermostat
+            );
+            s
+        }
+        None => {
+            log::info!("no stored settings; using defaults");
+            Settings::default()
+        }
+    };
+
+    static ALIGNED: StaticCell<embassy_boot::AlignedBuffer<4>> = StaticCell::new();
+    let aligned = &mut ALIGNED.init(embassy_boot::AlignedBuffer([0; 4])).0;
+    let updater = embassy_boot_esp::Updater::new(
+        flash,
+        &parts,
+        aligned,
+        embassy_boot_esp::image::CHIP_ESP32S3,
+        &embassy_boot_esp::image::ESP32S3,
+    );
+
+    static DEVICE: StaticCell<Shared> = StaticCell::new();
+    let dev = Handle(DEVICE.init(Mutex::new(RefCell::new(Device::new(
+        settings,
+        store,
+        settings_flash,
+        updater,
+    )))));
+    let boot = dev.with(|d| d.boot);
+    log::info!("boot state: {}", boot.as_str());
+    if dev.with(|d| !d.settings.is_provisioned()) {
+        log::info!("not provisioned: open the web UI to set the admin password");
+    }
+
+    let stack = net::start(&spawner, peripherals.WIFI, dev).await;
+    spawner.spawn(mdns::task(stack, dev).unwrap());
+    spawner.spawn(fetch::task(stack, dev).unwrap());
+    for _ in 0..web::TASKS {
+        spawner.spawn(web::task(stack, dev).unwrap());
+    }
+
+    let mut screen = screen::Screen::new(screen::Pins {
+        spi: peripherals.SPI2,
+        dma: peripherals.DMA_CH0,
+        cs: peripherals.GPIO45,
+        sck: peripherals.GPIO47,
+        d0: peripherals.GPIO21,
+        d1: peripherals.GPIO48,
+        d2: peripherals.GPIO40,
+        d3: peripherals.GPIO39,
+        backlight: peripherals.GPIO1,
+        i2c: peripherals.I2C0,
+        sda: peripherals.GPIO4,
+        scl: peripherals.GPIO8,
+        touch_reset: peripherals.GPIO12,
+    })
+    .await;
+    let ui = dashboard_ui::AppWindow::new().expect("ui");
+    ui.on_boost(move |zone, on| {
+        log::info!(
+            "boost pressed: zone {zone} {}",
+            if on { "on" } else { "off" }
+        );
+        dev.with(|d| d.boost_request = Some((zone as u8, on)));
+    });
+    ui.show().expect("show");
+
+    // The screen, and the supervisor jobs the thermostat runs in its own loop.
+    let mut shown_generation = None;
+    let mut up_since: Option<Instant> = None;
+    let mut confirmed = boot == BootState::Booted;
+    loop {
+        wdt.feed();
+        let (generation, host) = dev.with(|d| (d.status_generation, d.settings.thermostat.clone()));
+        if shown_generation != Some(generation) {
+            shown_generation = Some(generation);
+            dev.with(|d| {
+                let host = if host.is_empty() {
+                    "No thermostat set: see the web UI"
+                } else {
+                    host.as_str()
+                };
+                dashboard_ui::show(&ui, host, d.shown.as_ref(), d.failure);
+            });
+        }
+        dashboard_ui::slint::platform::update_timers_and_animations();
+        screen.poll_touch();
+        screen.render();
+
+        if !confirmed {
+            if stack.config_v4().is_some() {
+                if up_since.get_or_insert_with(Instant::now).elapsed() >= CONFIRM_AFTER {
+                    match dev.with(|d| d.confirm_boot()) {
+                        Ok(()) => log::info!("image confirmed"),
+                        Err(e) => log::error!("confirming image failed: {e:?}"),
+                    }
+                    confirmed = true;
+                }
+            } else {
+                up_since = None;
+            }
+        }
+        if dev.with(|d| d.reboot_requested) {
+            log::info!("rebooting");
+            // Give the HTTP response time to leave.
+            Timer::after(Duration::from_millis(700)).await;
+            esp_hal::system::software_reset();
+        }
+        Timer::after(Duration::from_millis(20)).await;
+    }
+}

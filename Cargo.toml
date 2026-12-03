@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/embassy-boot-esp", "crates/thermostat-core", "crates/esp-openeth", "firmware/bootloader", "firmware/app", "xtask"]
+members = ["crates/embassy-boot-esp", "crates/thermostat-core", "crates/dashboard-core", "crates/dashboard-ui", "crates/axs15231b", "crates/esp-openeth", "firmware/bootloader", "firmware/app", "firmware/dashboard", "xtask"]
 # Crates that build and test on the host. Firmware crates are built through
 # `cargo xtask` with the Xtensa toolchain.
 
@@ -11,6 +11,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 thermostat-core = { path = "crates/thermostat-core" }
+dashboard-core = { path = "crates/dashboard-core" }
 embassy-boot-esp = { path = "crates/embassy-boot-esp" }
 esp-openeth = { path = "crates/esp-openeth" }
 

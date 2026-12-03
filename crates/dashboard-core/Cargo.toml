@@ -1,0 +1,22 @@
+[package]
+name = "dashboard-core"
+description = "Hardware-independent dashboard logic: thermostat status, boost requests, settings, web UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+thermostat-core = { workspace = true }
+heapless = { workspace = true, features = ["serde"] }
+serde = { version = "1", default-features = false, features = ["derive"] }
+serde-json-core = { version = "0.7", default-features = false, features = ["heapless"] }
+embedded-io-async = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+dashboard-core = { path = ".", features = ["std"] }
+futures-executor = "0.3"

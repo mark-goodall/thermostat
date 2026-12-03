@@ -1,5 +1,6 @@
 //! `cargo xtask <command>`: build images, run QEMU, flash and update devices.
 
+mod chip;
 mod e2e;
 mod espimage;
 mod layout;
@@ -13,6 +14,9 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+
+use chip::Chip;
+use layout::Layout;
 
 #[derive(Parser)]
 #[command(about = "Thermostat firmware tasks")]
@@ -83,6 +87,8 @@ enum Cmd {
     },
     /// Write device settings (admin login, WiFi, ...) into the settings partition over serial.
     Provision(provision::Args),
+    /// Write the dashboard's settings (admin password, WiFi, thermostat) over USB.
+    ProvisionDashboard(provision::DashboardArgs),
     /// Combine the bootloader, partition table and an existing app image into a flash file.
     Assemble {
         app_image: PathBuf,
@@ -96,6 +102,9 @@ enum Cmd {
         version: String,
         #[arg(long)]
         out: PathBuf,
+        /// `esp32` or `esp32s3`.
+        #[arg(long, default_value = "esp32", value_parser = ["esp32", "esp32s3"])]
+        chip: String,
     },
 }
 
@@ -112,14 +121,26 @@ pub struct BuildArgs {
     /// Extra cargo features for the app (comma separated).
     #[arg(long, default_value = "")]
     pub features: String,
-    /// Board: `single` (one relay, GPIO16) or `dual` (two zones, GPIO16 and
-    /// GPIO17). Dual images go to `target/images/<target>-dual/` and carry
-    /// `@dual` in their version, so neither board accepts the other's updates.
-    #[arg(long, default_value = "single", value_parser = ["single", "dual"])]
+    /// Board: the thermostat's `single` (one relay, GPIO16) or `dual` (two zones, GPIO16 and
+    /// GPIO17), or `dashboard` (the ESP32-S3 touch display; `--target` is ignored). Dual images go
+    /// to `target/images/<target>-dual/` and carry `@dual` in their version, dashboard images go to
+    /// `target/images/dashboard/` with `@dashboard`, so no board accepts another's updates.
+    #[arg(long, default_value = "single", value_parser = ["single", "dual", "dashboard"])]
     pub board: String,
 }
 
+impl BuildArgs {
+    pub fn chip(&self) -> Chip {
+        if self.board == "dashboard" {
+            Chip::Esp32s3
+        } else {
+            Chip::Esp32
+        }
+    }
+}
+
 pub struct Artifacts {
+    pub chip: Chip,
     pub dir: PathBuf,
     pub bootloader: PathBuf,
     pub partitions: PathBuf,
@@ -181,13 +202,24 @@ fn main() -> Result<()> {
             zones_only,
         } => qemu::run_tests(release, zones_only),
         Cmd::Provision(args) => provision::run(&args),
+        Cmd::ProvisionDashboard(args) => provision::run_dashboard(&args),
         Cmd::Assemble { app_image, out } => {
-            let bl = build_bootloader()?;
-            std::fs::write(out, merge(&bl, &std::fs::read(app_image)?)?)?;
+            let bl = build_bootloader(Chip::Esp32)?;
+            std::fs::write(out, merge(Chip::Esp32, &bl, &std::fs::read(app_image)?)?)?;
             Ok(())
         }
-        Cmd::PackElf { elf, version, out } => {
-            let img = espimage::app_image(&espimage::read_elf(&elf)?, &version)?;
+        Cmd::PackElf {
+            elf,
+            version,
+            out,
+            chip,
+        } => {
+            let chip = if chip == "esp32s3" {
+                Chip::Esp32s3
+            } else {
+                Chip::Esp32
+            };
+            let img = espimage::app_image(&espimage::read_elf(&elf)?, &version, chip)?;
             std::fs::write(&out, img)?;
             Ok(())
         }
@@ -204,8 +236,10 @@ pub fn workspace_root() -> PathBuf {
 /// Run cargo with the Xtensa toolchain for one firmware package.
 fn cargo_esp(
     package: &str,
+    chip: Chip,
     release: bool,
     features: &str,
+    no_default_features: bool,
     extra_env: &[(&str, String)],
 ) -> Result<PathBuf> {
     let root = workspace_root();
@@ -217,7 +251,7 @@ fn cargo_esp(
             "-p",
             package,
             "--target",
-            "xtensa-esp32-none-elf",
+            chip.triple(),
             "-Zbuild-std=core,alloc",
         ])
         .env_remove("RUSTUP_TOOLCHAIN")
@@ -225,6 +259,9 @@ fn cargo_esp(
         .env_remove("RUSTC");
     if release {
         cmd.arg("--release");
+    }
+    if no_default_features {
+        cmd.arg("--no-default-features");
     }
     if !features.is_empty() {
         cmd.args(["--features", features]);
@@ -244,7 +281,8 @@ fn cargo_esp(
     }
     let profile = if release { "release" } else { "debug" };
     Ok(root
-        .join("target/xtensa-esp32-none-elf")
+        .join("target")
+        .join(chip.triple())
         .join(profile)
         .join(package))
 }
@@ -267,30 +305,41 @@ fn esp_path() -> Option<String> {
 
 pub fn build(args: &BuildArgs) -> Result<Artifacts> {
     let root = workspace_root();
+    let chip = args.chip();
+    let dashboard = args.board == "dashboard";
     let dual = args.board == "dual";
-    let dir = root.join("target/images").join(if dual {
-        format!("{}-dual", args.target)
-    } else {
-        args.target.clone()
+    let dir = root.join("target/images").join(match args.board.as_str() {
+        "dashboard" => "dashboard".to_string(),
+        "dual" => format!("{}-dual", args.target),
+        _ => args.target.clone(),
     });
     std::fs::create_dir_all(&dir)?;
 
-    let bl = build_bootloader()?;
+    let bl = build_bootloader(chip)?;
 
-    let mut features = args.target.clone();
+    let mut features = if dashboard {
+        String::new()
+    } else {
+        args.target.clone()
+    };
     if dual {
         features.push_str(",board-dual");
     }
     if !args.features.is_empty() {
-        features = format!("{features},{}", args.features);
+        features = if features.is_empty() {
+            args.features.clone()
+        } else {
+            format!("{features},{}", args.features)
+        };
     }
     // The board travels in the version string (`@dual`); see `platform::image_board`.
     let mut version = args.version.clone().unwrap_or_else(default_version);
     if version.contains('@') {
         bail!("the version may not contain '@' (it marks the board)");
     }
-    if dual {
-        version.push_str("@dual");
+    if dual || dashboard {
+        version.push('@');
+        version.push_str(&args.board);
     }
     if version.len() > embassy_boot_esp::image::VERSION_LEN {
         bail!(
@@ -298,22 +347,35 @@ pub fn build(args: &BuildArgs) -> Result<Artifacts> {
             embassy_boot_esp::image::VERSION_LEN
         );
     }
+    let (package, image_name, version_env) = if dashboard {
+        ("dashboard-firmware", "dashboard.img", "DASHBOARD_VERSION")
+    } else {
+        (
+            "thermostat-firmware",
+            "thermostat.img",
+            "THERMOSTAT_VERSION",
+        )
+    };
     let app_elf = cargo_esp(
-        "thermostat-firmware",
+        package,
+        chip,
         args.release,
         &features,
-        &[("THERMOSTAT_VERSION", version.clone())],
+        false,
+        &[(version_env, version.clone())],
     )?;
-    let app = espimage::app_image(&espimage::read_elf(&app_elf)?, &version)?;
-    let active = layout::active();
+    let app = espimage::app_image(&espimage::read_elf(&app_elf)?, &version, chip)?;
+    let layout = Layout::for_chip(chip);
+    let active = layout.active();
 
-    let table = layout::table_bin();
-    let merged = merge(&bl, &app)?;
+    let table = layout.table_bin();
+    let merged = merge(chip, &bl, &app)?;
 
     let a = Artifacts {
+        chip,
         bootloader: dir.join("bootloader.bin"),
         partitions: dir.join("partitions.bin"),
-        app: dir.join("thermostat.img"),
+        app: dir.join(image_name),
         merged: dir.join("flash.bin"),
         dir,
     };
@@ -330,33 +392,37 @@ pub fn build(args: &BuildArgs) -> Result<Artifacts> {
     Ok(a)
 }
 
-fn build_bootloader() -> Result<Vec<u8>> {
-    let flash_mib = (layout::FLASH_SIZE >> 20).to_string();
+fn build_bootloader(chip: Chip) -> Result<Vec<u8>> {
+    let layout = Layout::for_chip(chip);
+    let flash_mib = (layout.flash_size >> 20).to_string();
     let elf = cargo_esp(
         "thermostat-bootloader",
+        chip,
         true,
-        "",
+        chip.name(),
+        true,
         &[("THERMOSTAT_FLASH_SIZE", flash_mib)],
     )?;
-    let bl = espimage::rom_image(&espimage::read_elf(&elf)?, layout::FLASH_SIZE)?;
-    if bl.len() as u32 > 0x8000 - layout::BOOTLOADER_OFFSET {
+    let bl = espimage::rom_image(&espimage::read_elf(&elf)?, layout.flash_size, chip)?;
+    if bl.len() as u32 > 0x8000 - layout.bootloader_offset {
         bail!("bootloader image too large ({} bytes)", bl.len());
     }
     Ok(bl)
 }
 
 /// A full flash image: bootloader, partition table, app; everything else erased.
-fn merge(bootloader: &[u8], app: &[u8]) -> Result<Vec<u8>> {
-    let active = layout::active();
+fn merge(chip: Chip, bootloader: &[u8], app: &[u8]) -> Result<Vec<u8>> {
+    let layout = Layout::for_chip(chip);
+    let active = layout.active();
     if app.len() as u32 > active.size {
         bail!(
             "application image ({} bytes) does not fit the active partition",
             app.len()
         );
     }
-    let table = layout::table_bin();
-    let mut merged = vec![0xFFu8; layout::FLASH_SIZE as usize];
-    merged[layout::BOOTLOADER_OFFSET as usize..][..bootloader.len()].copy_from_slice(bootloader);
+    let table = layout.table_bin();
+    let mut merged = vec![0xFFu8; layout.flash_size as usize];
+    merged[layout.bootloader_offset as usize..][..bootloader.len()].copy_from_slice(bootloader);
     merged[0x8000..0x8000 + table.len()].copy_from_slice(&table);
     merged[active.offset as usize..][..app.len()].copy_from_slice(app);
     Ok(merged)
@@ -378,8 +444,9 @@ fn default_version() -> String {
 }
 
 fn flash(a: &Artifacts, port: Option<String>, erase_settings: bool) -> Result<()> {
+    let layout = Layout::for_chip(a.chip);
     let mut cmd = Command::new("espflash");
-    cmd.args(["write-bin", "--chip", "esp32"]);
+    cmd.args(["write-bin", "--chip", a.chip.name()]);
     if let Some(p) = &port {
         cmd.args(["--port", p]);
     }
@@ -404,33 +471,37 @@ fn flash(a: &Artifacts, port: Option<String>, erase_settings: bool) -> Result<()
         c.args(&base);
         c
     };
-    run(&mut fresh(), layout::BOOTLOADER_OFFSET, &a.bootloader)?;
+    run(&mut fresh(), layout.bootloader_offset, &a.bootloader)?;
     run(&mut fresh(), 0x8000, &a.partitions)?;
     // A blank state partition means "boot the active image"; clear any stale swap state.
-    let state = layout::partitions()
-        .into_iter()
-        .find(|p| p.label() == "bootstate")
-        .unwrap();
+    let state = layout.find("bootstate");
     let blank = a.dir.join("blank-state.bin");
     std::fs::write(&blank, vec![0xFFu8; state.size as usize])?;
     run(&mut fresh(), state.offset, &blank)?;
     if erase_settings {
-        let settings = layout::partitions()
-            .into_iter()
-            .find(|p| p.label() == "settings")
-            .unwrap();
+        let settings = layout.find("settings");
         let blank = a.dir.join("blank-settings.bin");
         std::fs::write(&blank, vec![0xFFu8; settings.size as usize])?;
         run(&mut fresh(), settings.offset, &blank)?;
     }
-    run(&mut fresh(), layout::active().offset, &a.app)
+    run(&mut fresh(), layout.active().offset, &a.app)
 }
 
 fn image_info(path: &Path) -> Result<()> {
     use embassy_boot_esp::image;
     let data = std::fs::read(path)?;
-    let info = image::inspect(&data, data.len() as u32, image::CHIP_ESP32, &image::ESP32)
-        .map_err(|e| anyhow::anyhow!("invalid image: {e:?}"))?;
+    let header =
+        image::Header::parse(&data).map_err(|e| anyhow::anyhow!("invalid image: {e:?}"))?;
+    let chip = Chip::from_image_chip(header.chip)
+        .ok_or_else(|| anyhow::anyhow!("unknown chip id {} in image", header.chip))?;
+    let info = image::inspect(
+        &data,
+        data.len() as u32,
+        chip.image_chip(),
+        chip.memory_map(),
+    )
+    .map_err(|e| anyhow::anyhow!("invalid image: {e:?}"))?;
+    println!("chip      {}", chip.name());
     println!("version   {}", info.header.version_str());
     println!("entry     {:#010x}", info.header.entry);
     println!("length    {} (+32 byte SHA-256)", info.header.image_len);

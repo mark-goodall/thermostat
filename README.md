@@ -18,6 +18,10 @@ driving the zone relay on GPIO16, with a status LED on GPIO23.
 | `crates/esp-openeth` | embassy-net driver for the Ethernet MAC emulated by QEMU (`open_eth`) |
 | `firmware/bootloader` | the bootloader binary (flashed at 0x1000 in place of ESP-IDF's) |
 | `firmware/app` | the application; feature `wifi` (hardware) or `qemu` (emulator) |
+| `crates/dashboard-core` | the dashboard's hardware-independent logic: thermostat status parsing, Boost requests, settings, web UI (host-tested) |
+| `crates/dashboard-ui` | the dashboard's Slint UI, for the firmware (`mcu`) and a desktop build (`desktop`, `dashboard-desktop`) |
+| `crates/axs15231b` | display + touch driver for the dashboard's panel (vendored from axs15231b-esp-hal 0.5.2, see its README) |
+| `firmware/dashboard` | the dashboard firmware (ESP32-S3, see "Dashboard") |
 | `xtask` | build/flash/emulate/update tooling and the end-to-end tests |
 | `tools/qemu` | patch + build script for Espressif QEMU so it can run esp-hal firmware |
 
@@ -283,6 +287,43 @@ ESP-IDF.
 Not done yet: TLS, and signed images. Anyone holding the admin password can
 install any image built for the ESP32. embassy-boot's ed25519 verification is
 the natural next step.
+
+## Dashboard
+
+A touch display that shows a thermostat's zones and boosts them: a Guition JC3248W535
+(ESP32-S3 rev 0.2, 16 MB flash, 8 MB octal PSRAM, 320×480 AXS15231B QSPI panel, I2C touch).
+
+- **Screen:** one dial per zone (temperature, setpoint, Heating / Idle / Boost N min) with a
+  Boost button, and a line saying which thermostat and when it last answered. The UI is
+  `crates/dashboard-ui/ui/dashboard.slint`, rendered landscape by Slint's software renderer.
+- **Thermostat:** reads `/api/status` every minute (5.5 s after start-up on the bench). Boost
+  sends `POST /api/boost` with the thermostat's admin password (HTTP Basic), then reads again.
+  The thermostat is named in the settings by hostname (found by mDNS browsing
+  `_thermostat._tcp`) or `a.b.c.d[:port]`.
+- **Web UI:** as the thermostat's: first-boot setup of the admin password (user `admin`), login,
+  settings (name, WiFi, thermostat, passwords), firmware upload, `/api/status`. Setup access point
+  `dashboard-XXXX` at http://192.168.4.1/ when no WiFi is configured.
+- **Updates:** the same bootloader (embassy-boot-esp, ESP32-S3 support), image format and
+  `xtask http-ota`; images carry `@dashboard` and the ESP32-S3 chip id, so neither device accepts
+  the other's. The swap of the 6 MiB slot takes about 4.5 minutes.
+
+```sh
+cargo xtask build --release --board dashboard          # -> target/images/dashboard/
+cargo xtask flash --release --board dashboard --port /dev/ttyACM0 [--erase-settings]
+cargo xtask provision-dashboard --port /dev/ttyACM0 --admin-password ... \
+    [--ssid NET --wifi-password ...] [--thermostat thermostat --thermostat-password ...]
+cargo xtask http-ota target/images/dashboard/dashboard.img --host dashboard.local --password ...
+# The screen on a PC (from a real thermostat), or rendered to a PNG:
+cargo run -p dashboard-ui --features desktop --bin dashboard-desktop -- --thermostat thermostat.local
+cargo run -p dashboard-ui --features desktop --bin dashboard-desktop -- --thermostat thermostat.local --png out.png
+```
+
+Flash layout (16 MiB): bootloader at 0x0 (the S3's ROM loads it there), partition table 0x8000,
+swap state 0x9000 (28 KiB), settings 0x10000, active 0x20000 (6 MiB), DFU 0x620000.
+
+Known limits: the panel and touch drivers run blocking. Their async versions waited on
+interrupt wake-ups that under esp-rtos 0.4 on the S3 were only acted on at the next timer
+interrupt; not yet resolved. The S3's USB serial console drops some log lines.
 
 ## Prerequisites
 
