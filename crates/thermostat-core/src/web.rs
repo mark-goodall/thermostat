@@ -1489,13 +1489,13 @@ fn settings_form(
             "<fieldset><legend>Zones</legend><p><small>One relay per zone, both on one heater: it runs \
 while any zone requests heat, and the minimum on time applies to the heater as a whole.</small></p>",
         )?;
-        for z in 0..zones {
+        for (z, name) in s.zone_names.iter().enumerate().take(zones) {
             write!(
                 w,
                 "<label>Zone {} name<input name={} value=\"{}\" maxlength={} placeholder=\"Zone {}\"></label>",
                 z + 1,
                 zone_field(z),
-                Escape(&s.zone_names[z]),
+                Escape(name),
                 crate::settings::MAX_SENSOR_NAME,
                 z + 1
             )?;
