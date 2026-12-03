@@ -1,7 +1,8 @@
 //! Dashboard firmware for the JC3248W535 (ESP32-S3, 16 MB flash, 8 MB PSRAM).
 //!
 //! Shows a thermostat's zones (from its `/api/status`, read every minute) on the touch screen, and
-//! boosts a zone from its Boost button. Settings (WiFi, which thermostat, passwords) are on the web
+//! boosts a zone from its Boost button. Tapping a zone's dial shows its last two hours, which are
+//! logged to the SD card and read back after a restart. Settings (WiFi, which thermostat, passwords) are on the web
 //! UI; updates go over HTTP like the thermostat's.
 //!
 //! Boot flow: the embassy-boot-esp bootloader has already swapped in any staged update. If this
@@ -17,6 +18,7 @@ mod fetch;
 mod mdns;
 mod net;
 mod screen;
+mod sd;
 mod web;
 
 use core::cell::RefCell;
@@ -129,9 +131,30 @@ async fn main(spawner: Spawner) -> ! {
         log::info!("not provisioned: open the web UI to set the admin password");
     }
 
+    // Before the network: formatting a new card takes seconds, with the watchdog fed throughout.
+    let sd_log = match sd::start(
+        sd::Pins {
+            spi: peripherals.SPI3,
+            cs: peripherals.GPIO10,
+            mosi: peripherals.GPIO11,
+            sck: peripherals.GPIO12,
+            miso: peripherals.GPIO13,
+        },
+        &mut || wdt.feed(),
+    ) {
+        Ok(log) => {
+            dev.with(|d| d.sd = log.describe());
+            Some(log)
+        }
+        Err(why) => {
+            dev.with(|d| d.sd = why);
+            None
+        }
+    };
+
     let stack = net::start(&spawner, peripherals.WIFI, dev).await;
     spawner.spawn(mdns::task(stack, dev).unwrap());
-    spawner.spawn(fetch::task(stack, dev).unwrap());
+    spawner.spawn(fetch::task(stack, dev, sd_log).unwrap());
     for _ in 0..web::TASKS {
         spawner.spawn(web::task(stack, dev).unwrap());
     }
@@ -149,7 +172,6 @@ async fn main(spawner: Spawner) -> ! {
         i2c: peripherals.I2C0,
         sda: peripherals.GPIO4,
         scl: peripherals.GPIO8,
-        touch_reset: peripherals.GPIO12,
     })
     .await;
     let ui = dashboard_ui::AppWindow::new().expect("ui");
@@ -177,7 +199,7 @@ async fn main(spawner: Spawner) -> ! {
                 } else {
                     host.as_str()
                 };
-                dashboard_ui::show(&ui, host, d.shown.as_ref(), d.failure);
+                dashboard_ui::show(&ui, host, d.shown.as_ref(), d.failure, &d.history);
             });
         }
         dashboard_ui::slint::platform::update_timers_and_animations();

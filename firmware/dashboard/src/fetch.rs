@@ -1,4 +1,5 @@
-//! Reads the thermostat's status every minute, and sends Boost presses (then reads at once).
+//! Reads the thermostat's status every minute, and sends Boost presses (then reads at once). Each
+//! reading is logged to the SD card and kept for the zones' two-hour plots.
 
 use core::fmt::Write as _;
 
@@ -11,6 +12,8 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::String;
 
 use crate::device::Handle;
+use crate::sd::Log;
+use dashboard_core::history::Sample;
 
 const INTERVAL: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -97,8 +100,39 @@ async fn boost(stack: Stack<'static>, dev: Handle, zone: u8, on: bool) -> Result
 /// unreachable: the first browse answers a second or two after the network comes up.
 const FIND_FOR: Duration = Duration::from_secs(30);
 
+/// Keep a reading: on the card, and in the two hours the plots show. The first reading with a
+/// time also brings back the last two hours from the card.
+fn record(dev: Handle, log: &mut Option<Log>, loaded: &mut bool, status: &Status) {
+    let Some(sample) = Sample::from_status(status) else {
+        return; // the thermostat has no time yet
+    };
+    Log::set_time(sample.time);
+    if !*loaded {
+        *loaded = true;
+        if let Some(log) = log.as_mut() {
+            let started = Instant::now();
+            let history = log.load(sample.time);
+            log::info!(
+                "sd: {} readings from the last two hours in {} ms",
+                history.len(),
+                started.elapsed().as_millis()
+            );
+            dev.with(|d| d.history = history);
+        }
+    }
+    if let Some(log) = log.as_mut() {
+        if let Err(e) = log.append(&sample) {
+            log.failures += 1;
+            log::warn!("sd: writing a reading failed: {e:?}");
+        }
+        dev.with(|d| d.sd = log.describe());
+    }
+    dev.with(|d| d.history.push(sample));
+}
+
 #[embassy_executor::task]
-pub async fn task(stack: Stack<'static>, dev: Handle) {
+pub async fn task(stack: Stack<'static>, dev: Handle, mut log: Option<Log>) {
+    let mut loaded = false;
     let mut unresolved_since: Option<Instant> = None;
     loop {
         // Wait for an address (polled: link_monitor is the stack's one config waiter).
@@ -139,6 +173,9 @@ pub async fn task(stack: Stack<'static>, dev: Handle) {
                 started.elapsed().as_millis()
             ),
             Err(e) => log::warn!("status read failed: {e:?}"),
+        }
+        if let Ok(status) = &result {
+            record(dev, &mut log, &mut loaded, status);
         }
         dev.with(|d| d.fetched(result));
         wait_for_next(dev).await;

@@ -1,0 +1,25 @@
+// The dashboard's SD card log: LOG/YYYYMMDD.PB, one file per local day, each a sequence of
+// length-delimited Samples (a varint length, then the message, as protobuf's writeDelimitedTo /
+// parseDelimitedFrom). Encoded and decoded by hand in src/history.rs with micropb's primitives;
+// this file is the schema for reading the logs elsewhere.
+syntax = "proto3";
+
+package thermodash;
+
+// One status read from the thermostat.
+message Sample {
+  // UTC, seconds since 1970, from the thermostat's local_time.
+  uint32 time = 1;
+  // The thermostat's local time minus UTC, in minutes.
+  sint32 utc_offset_min = 2;
+  // In the thermostat's zone order.
+  repeated Zone zones = 3;
+}
+
+message Zone {
+  // Hundredths of a degree C from the zone's lead sensor (the one furthest below its setpoint);
+  // absent without a reading.
+  optional sint32 temperature_cdeg = 1;
+  optional sint32 setpoint_cdeg = 2;
+  bool heating = 3;
+}

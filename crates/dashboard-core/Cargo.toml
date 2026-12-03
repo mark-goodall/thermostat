@@ -16,6 +16,11 @@ serde = { version = "1", default-features = false, features = ["derive"] }
 serde-json-core = { version = "0.7", default-features = false, features = ["heapless"] }
 embedded-io-async = { workspace = true }
 log = { workspace = true }
+# Protobuf wire format for the SD card's log; messages are encoded by hand (micropb-gen needs protoc).
+micropb = { version = "0.7", default-features = false, features = ["encode", "decode"] }
+# The SD card's FAT file system (the firmware drives the card over SPI with it).
+embedded-sdmmc = { version = "0.10", default-features = false, features = ["log"] }
+libm = "0.2"
 
 [dev-dependencies]
 dashboard-core = { path = ".", features = ["std"] }

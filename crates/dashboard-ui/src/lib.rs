@@ -10,6 +10,8 @@ extern crate alloc;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
+use dashboard_core::history::History;
+use dashboard_core::plot;
 use dashboard_core::status::Status;
 use dashboard_core::view::{self, Failure};
 pub use slint;
@@ -56,9 +58,22 @@ impl TargetPixel for BigEndianRgb565 {
     }
 }
 
-/// Fill the screen from the last status read (kept on screen after a failed fetch) and the latest
-/// fetch's failure, if it failed.
-pub fn show(ui: &AppWindow, host: &str, last: Option<&Status>, failure: Option<Failure>) {
+/// The plot area of a zone's plot screen, in pixels.
+pub const PLOT_AREA: plot::Area = plot::Area {
+    width: 428.0,
+    height: 250.0,
+};
+
+/// Fill the screen from the last status read (kept on screen after a failed fetch), the latest
+/// fetch's failure, if it failed, and the last two hours of readings for the zones' plots.
+pub fn show(
+    ui: &AppWindow,
+    host: &str,
+    last: Option<&Status>,
+    failure: Option<Failure>,
+    history: &History,
+) {
+    show_plots(ui, last, history);
     let states: Vec<State> = last
         .map(|status| {
             status
@@ -84,6 +99,50 @@ pub fn show(ui: &AppWindow, host: &str, last: Option<&Status>, failure: Option<F
     ui.set_status_text(SharedString::from(
         view::status_line(host, last, failure).as_str(),
     ));
+}
+
+fn show_plots(ui: &AppWindow, last: Option<&Status>, history: &History) {
+    let plots: Vec<ZonePlot> = last
+        .map(|status| {
+            status
+                .zones
+                .iter()
+                .map(|z| {
+                    let p = plot::zone_plot(history, z.index as usize, PLOT_AREA);
+                    let summary = alloc::format!(
+                        "{}, set {}, {}",
+                        view::temperature_text(z.temperature),
+                        view::temperature_text(z.setpoint),
+                        view::state_text(z)
+                    );
+                    ZonePlot {
+                        name: SharedString::from(z.name.as_str()),
+                        summary: SharedString::from(summary),
+                        has_data: !p.temperature.is_empty() || !p.setpoint.is_empty(),
+                        temperature: SharedString::from(p.temperature),
+                        setpoint: SharedString::from(p.setpoint),
+                        heating: SharedString::from(p.heating),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ticks: Vec<Tick> = history
+        .latest()
+        .map(|s| {
+            plot::ticks(s.time, PLOT_AREA)
+                .into_iter()
+                .map(|t| Tick {
+                    x: t.x,
+                    text: SharedString::from(t.text.as_str()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ui.set_plots(ModelRc::from(Rc::new(VecModel::from(plots))));
+    ui.set_ticks(ModelRc::from(Rc::new(VecModel::from(ticks))));
+    ui.set_plot_width(PLOT_AREA.width);
+    ui.set_plot_height(PLOT_AREA.height);
 }
 
 #[cfg(test)]

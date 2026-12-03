@@ -4,6 +4,7 @@
 
 use core::cell::RefCell;
 
+use dashboard_core::history::History;
 use dashboard_core::settings::Settings;
 use dashboard_core::status::Status;
 use dashboard_core::view::Failure;
@@ -46,6 +47,10 @@ pub struct Device {
     pub failure: Option<Failure>,
     /// Bumped whenever `shown`/`failure` change, so the screen knows to refresh.
     pub status_generation: u32,
+    /// The last two hours of readings, for the zones' plots.
+    pub history: History,
+    /// The SD card log's state, for the status page.
+    pub sd: String<64>,
     pub discovered: Vec<Discovered, 8>,
     /// A Boost press waiting for the fetch task: (zone, on).
     pub boost_request: Option<(u8, bool)>,
@@ -78,6 +83,8 @@ impl Device {
             shown: None,
             failure: None,
             status_generation: 0,
+            history: History::new(),
+            sd: String::new(),
             discovered: Vec::new(),
             boost_request: None,
             reboot_requested: false,
@@ -256,6 +263,8 @@ impl Platform for Handle {
                 u32::MAX => None,
                 v => Some(((v >> 16) as u16, v as u16)),
             },
+            sd: d.sd.clone(),
+            plot_readings: d.history.len(),
         })
     }
 

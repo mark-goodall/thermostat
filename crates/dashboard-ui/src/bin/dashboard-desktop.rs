@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! dashboard-desktop --thermostat HOST[:PORT] [--password PW] [--interval SECS] [--png FILE]
+//!     [--status-file F] [--history LOG.PB]... [--record LOG.PB] [--plot ZONE]
 //! ```
 //!
 //! Fetches `/api/status` every `--interval` seconds (default 60), and right after a boost. Boost
@@ -9,6 +10,10 @@
 //! `--png FILE` fetches once, renders the screen to FILE at 480x320 and exits, with no window
 //! (the same software renderer and RGB565 pixels as the panel). With `--status-file F` it renders
 //! a saved `/api/status` body instead of fetching.
+//!
+//! The zones' two-hour plots start from `--history` files (the SD card's `LOG/YYYYMMDD.PB`), and
+//! take each reading fetched. `--record FILE` appends each reading to FILE in the card's format.
+//! `--plot ZONE` opens that zone's plot (0 is the first), as tapping its dial does.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -18,6 +23,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dashboard_core::client;
+use dashboard_core::history::{self, History, Sample};
 use dashboard_core::status::{self, Status};
 use dashboard_core::view::Failure;
 use dashboard_ui::{AppWindow, HEIGHT, WIDTH};
@@ -32,12 +38,16 @@ struct Args {
     png: Option<String>,
     /// Render this saved `/api/status` body instead of fetching (with --png).
     status_file: Option<String>,
+    history: Vec<String>,
+    record: Option<String>,
+    plot: Option<usize>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
     let (mut host, mut password, mut interval, mut png, mut status_file) =
         (None, None, 60, None, None);
+    let (mut history, mut record, mut plot) = (Vec::new(), None, None);
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
@@ -50,6 +60,9 @@ fn parse_args() -> Result<Args, String> {
             }
             "--png" => png = Some(value()?),
             "--status-file" => status_file = Some(value()?),
+            "--history" => history.push(value()?),
+            "--record" => record = Some(value()?),
+            "--plot" => plot = Some(value()?.parse().map_err(|_| "--plot needs a zone number")?),
             _ => return Err(format!("unknown argument {a}")),
         }
     }
@@ -59,7 +72,47 @@ fn parse_args() -> Result<Args, String> {
         interval: Duration::from_secs(interval),
         png,
         status_file,
+        history,
+        record,
+        plot,
     })
+}
+
+/// The readings in log files, oldest file first.
+fn load_history(files: &[String]) -> Result<History, String> {
+    let mut history = History::new();
+    for path in files {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let good = Sample::decode_records(&bytes, |s| {
+            history.push(s);
+        });
+        if good < bytes.len() {
+            eprintln!(
+                "{path}: {} bytes at the end don't decode; ignored",
+                bytes.len() - good
+            );
+        }
+    }
+    Ok(history)
+}
+
+/// Keep a fetched reading: into the history, and appended to the --record file.
+fn keep(history: &mut History, record: Option<&str>, status: &Status) -> Result<(), String> {
+    let Some(sample) = Sample::from_status(status) else {
+        return Ok(()); // the thermostat has no time yet
+    };
+    if let Some(path) = record {
+        let mut buf = [0u8; history::MAX_RECORD];
+        let n = sample.encode_record(&mut buf);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(&buf[..n]))
+            .map_err(|e| format!("{path}: {e}"))?;
+    }
+    history.push(sample);
+    Ok(())
 }
 
 /// One request to the thermostat; returns the status code and body.
@@ -139,15 +192,29 @@ fn render_png(args: &Args, path: &str) -> Result<(), String> {
     window.set_size(slint::PhysicalSize::new(WIDTH, HEIGHT));
     slint::platform::set_platform(Box::new(Headless(window.clone()))).map_err(|e| e.to_string())?;
     let ui = AppWindow::new().map_err(|e| e.to_string())?;
+    let mut history = load_history(&args.history)?;
     let mut shown = Shown::default();
-    shown.update(match &args.status_file {
+    let fetched = match &args.status_file {
         Some(path) => {
             let body = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
             status::parse(&body).map_err(|_| Failure::BadStatus)
         }
         None => fetch_status(&args.host),
-    });
-    dashboard_ui::show(&ui, &args.host, shown.last.as_ref(), shown.failure);
+    };
+    if let Ok(status) = &fetched {
+        keep(&mut history, args.record.as_deref(), status)?;
+    }
+    shown.update(fetched);
+    dashboard_ui::show(
+        &ui,
+        &args.host,
+        shown.last.as_ref(),
+        shown.failure,
+        &history,
+    );
+    if let Some(zone) = args.plot {
+        ui.set_plot_zone(zone as i32);
+    }
     ui.show().map_err(|e| e.to_string())?;
 
     let mut pixels = vec![Rgb565Pixel(0); (WIDTH * HEIGHT) as usize];
@@ -183,21 +250,32 @@ fn render_png(args: &Args, path: &str) -> Result<(), String> {
 
 fn run_window(args: Args) -> Result<(), String> {
     let ui = AppWindow::new().map_err(|e| e.to_string())?;
-    dashboard_ui::show(&ui, &args.host, None, None);
+    let mut history = load_history(&args.history)?;
+    dashboard_ui::show(&ui, &args.host, None, None, &history);
+    if let Some(zone) = args.plot {
+        ui.set_plot_zone(zone as i32);
+    }
 
     // A message makes the poller fetch at once (after a boost) instead of waiting for the interval.
     let (refresh, wake) = mpsc::channel::<()>();
     {
         let (weak, host, interval) = (ui.as_weak(), args.host.clone(), args.interval);
+        let record = args.record.clone();
         std::thread::spawn(move || {
             let mut shown = Shown::default();
             loop {
-                shown.update(fetch_status(&host));
+                let fetched = fetch_status(&host);
+                if let Ok(status) = &fetched
+                    && let Err(e) = keep(&mut history, record.as_deref(), status)
+                {
+                    eprintln!("dashboard-desktop: {e}");
+                }
+                shown.update(fetched);
                 let (last, failure, host) = (shown.last.clone(), shown.failure, host.clone());
-                let weak = weak.clone();
+                let (weak, history) = (weak.clone(), history.clone());
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak.upgrade() {
-                        dashboard_ui::show(&ui, &host, last.as_ref(), failure);
+                        dashboard_ui::show(&ui, &host, last.as_ref(), failure, &history);
                     }
                 });
                 if let Err(mpsc::RecvTimeoutError::Disconnected) = wake.recv_timeout(interval) {

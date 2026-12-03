@@ -1,7 +1,9 @@
 //! The JC3248W535's panel and touch, driven by Slint.
 //!
 //! Pins (from the axs15231b driver, which was developed on this board): QSPI CS 45, SCK 47,
-//! D0-D3 21/48/40/39, backlight 1 (active high); touch I2C SDA 4, SCL 8, reset 12, address 0x3B.
+//! D0-D3 21/48/40/39, backlight 1 (active high); touch I2C SDA 4, SCL 8, address 0x3B. The
+//! driver's examples reset the touch controller from GPIO 12, but on this board that is the SD
+//! card's clock; the controller works without the reset.
 //!
 //! The panel is 320x480 portrait and can neither rotate nor take partial windows, so Slint renders
 //! the 480x320 landscape UI rotated straight into a full 320x480 frame in PSRAM (big-endian RGB565,
@@ -23,7 +25,7 @@ use dashboard_ui::slint::platform::software_renderer::{
 };
 use dashboard_ui::slint::platform::{PointerEventButton, WindowEvent};
 use dashboard_ui::slint::{LogicalPosition, PhysicalSize};
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::Instant;
 use esp_hal::dma::DmaTxBuf;
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::i2c::master::I2c;
@@ -55,7 +57,6 @@ pub struct Pins<'d> {
     pub i2c: esp_hal::peripherals::I2C0<'d>,
     pub sda: esp_hal::peripherals::GPIO4<'d>,
     pub scl: esp_hal::peripherals::GPIO8<'d>,
-    pub touch_reset: esp_hal::peripherals::GPIO12<'d>,
 }
 
 pub struct Screen {
@@ -118,12 +119,6 @@ impl Screen {
             .init(&mut esp_hal::delay::Delay::new())
             .expect("panel init");
 
-        // Touch controller: reset low 200 ms, then high 200 ms before the first read.
-        let mut reset = Output::new(p.touch_reset, Level::Low, OutputConfig::default());
-        Timer::after(Duration::from_millis(200)).await;
-        reset.set_high();
-        Timer::after(Duration::from_millis(200)).await;
-        core::mem::forget(reset); // keep it driven high
         // Blocking I2C: a touch read is ~0.5 ms. The async driver's completion wake-up was lost under
         // esp-rtos 0.4 on this chip (the task only resumed at the next timer interrupt).
         let i2c = I2c::new(

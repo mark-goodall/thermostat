@@ -57,6 +57,10 @@ pub struct DeviceStatus {
     pub touch_events: u32,
     pub touch_errors: u32,
     pub last_touch: Option<(u16, u16)>,
+    /// The SD card log: e.g. "SDHC 31.9 GB, 1440 readings logged", or why it isn't logging.
+    pub sd: String<64>,
+    /// Readings in the zones' two-hour plots.
+    pub plot_readings: usize,
 }
 
 /// What the web UI needs from the device.
@@ -442,10 +446,12 @@ fn status_page(
     write!(
         w,
         "<table><tr><td>Firmware</td><td>{}</td></tr><tr><td>Network</td><td>{}</td></tr>\
-<tr><td>Up</td><td>{} min</td></tr><tr><td>Thermostat</td><td>{}</td></tr></table>",
+<tr><td>Up</td><td>{} min</td></tr><tr><td>SD card</td><td>{}</td></tr>\
+<tr><td>Thermostat</td><td>{}</td></tr></table>",
         Escape(version),
         Escape(&st.network),
         st.uptime_s / 60,
+        Escape(&st.sd),
         if s.thermostat.is_empty() {
             String::<128>::try_from("not set: choose one under Settings").unwrap_or_default()
         } else {
@@ -498,8 +504,13 @@ fn status_json(
     let zones = st.shown.as_ref().map_or(0, |x| x.zones.len());
     write!(
         w,
-        ",\"zones\":{zones},\"heap_free\":{},\"touch\":{{\"events\":{},\"errors\":{},\"last\":",
-        st.heap_free, st.touch_events, st.touch_errors
+        ",\"zones\":{zones},\"heap_free\":{},\"sd\":\"{}\",\"plot_readings\":{},\
+\"touch\":{{\"events\":{},\"errors\":{},\"last\":",
+        st.heap_free,
+        Escape(&st.sd),
+        st.plot_readings,
+        st.touch_events,
+        st.touch_errors
     )?;
     match st.last_touch {
         Some((x, y)) => write!(w, "[{x},{y}]}}}}"),
@@ -760,15 +771,17 @@ mod tests {
         p.status.shown =
             Some(crate::status::parse(include_bytes!("../testdata/status-dual.json")).unwrap());
         p.status.failure = Some(Failure::Unreachable);
+        p.status.sd = String::try_from("SDHC 31.9 GB, 3 readings logged").unwrap();
         let out = run(&mut p, "GET /api/status HTTP/1.1\r\n\r\n");
         let body = out.split("\r\n\r\n").nth(1).unwrap();
         assert_eq!(
             body,
             "{\"version\":\"0.1.0@dashboard\",\"uptime_s\":0,\"provisioned\":true,\"network\":\"wifi 192.168.88.60\",\
 \"thermostat\":\"thermostat\",\"updated\":\"19:06\",\"error\":\"unreachable\",\"zones\":2,\"heap_free\":0,\
-\"touch\":{\"events\":0,\"errors\":0,\"last\":null}}"
+\"sd\":\"SDHC 31.9 GB, 3 readings logged\",\"plot_readings\":0,\"touch\":{\"events\":0,\"errors\":0,\"last\":null}}"
         );
         let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
+        assert!(page.contains("<td>SD card</td><td>SDHC 31.9 GB, 3 readings logged</td>"));
         assert!(page.contains("No reply from thermostat, last update 19:06"));
         assert!(page.contains("<b>Upstairs</b></td><td>17.5°C</td><td>set 17.8°C</td><td>Idle"));
     }

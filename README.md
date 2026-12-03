@@ -296,6 +296,14 @@ A touch display that shows a thermostat's zones and boosts them: a Guition JC324
 - **Screen:** one dial per zone (temperature, setpoint, Heating / Idle / Boost N min) with a
   Boost button, and a line saying which thermostat and when it last answered. The UI is
   `crates/dashboard-ui/ui/dashboard.slint`, rendered landscape by Slint's software renderer.
+  Tapping a dial opens that zone's last two hours, as thermostat-backend plots them
+  (temperature, dashed setpoint, heating shaded, 10-35 °C); tapping again goes back.
+- **SD card:** each reading is appended to `LOG/YYYYMMDD.PB` (one file per local day), as
+  length-delimited protobuf `Sample`s (schema: `crates/dashboard-core/history.proto`; about 20
+  bytes a reading). After a restart the plots start from the card's last two hours. A card the
+  FAT driver can't read (no partition table, exFAT, damaged) is formatted FAT32; one that doesn't
+  answer is left alone. SPI: CS 10, MOSI 11, SCK 12, MISO 13. The card's state is on the status
+  page and in `/api/status` (`sd`).
 - **Thermostat:** reads `/api/status` every minute (5.5 s after start-up on the bench). Boost
   sends `POST /api/boost` with the thermostat's admin password (HTTP Basic), then reads again.
   The thermostat is named in the settings by hostname (found by mDNS browsing
@@ -316,6 +324,9 @@ cargo xtask http-ota target/images/dashboard/dashboard.img --host dashboard.loca
 # The screen on a PC (from a real thermostat), or rendered to a PNG:
 cargo run -p dashboard-ui --features desktop --bin dashboard-desktop -- --thermostat thermostat.local
 cargo run -p dashboard-ui --features desktop --bin dashboard-desktop -- --thermostat thermostat.local --png out.png
+# A zone's plot from log files copied off the card (--record FILE logs as the card does):
+cargo run -p dashboard-ui --features desktop --bin dashboard-desktop -- --thermostat thermostat.local \
+    --history 20261203.PB --plot 0 --png plot.png
 ```
 
 Flash layout (16 MiB): bootloader at 0x0 (the S3's ROM loads it there), partition table 0x8000,

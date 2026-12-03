@@ -42,3 +42,5 @@ static_cell = { workspace = true }
 critical-section = "1.2"
 smoltcp = { version = "0.13", default-features = false, features = ["auto-icmp-echo-reply"] }
 log = { workspace = true }
+embedded-hal-bus = "0.3"
+embedded-sdmmc = { version = "0.10", default-features = false, features = ["log"] }
