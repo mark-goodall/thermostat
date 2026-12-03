@@ -123,6 +123,41 @@ impl Log {
     }
 }
 
+/// The record log for other firmware's own records (the dashboard's settings): the same
+/// power-fail-safe, wear-levelled format, with the caller's magic and encoding.
+pub struct RecordLog(Log);
+
+impl RecordLog {
+    /// Largest payload a record can carry.
+    pub const MAX_PAYLOAD: usize = MAX_PAYLOAD;
+
+    /// Scan the region; `accept` sees each valid record's payload and returns whether it decodes.
+    /// The newest accepted record wins.
+    pub fn load<F: NorFlash>(
+        flash: &mut F,
+        magic: [u8; 4],
+        mut accept: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Self, StoreError> {
+        Log::scan(flash, u32::from_le_bytes(magic), MAX_PAYLOAD, |_, p| {
+            accept(p)
+        })
+        .map(Self)
+    }
+
+    /// Write `payload` (at most [`Self::MAX_PAYLOAD`] bytes) as the newest record.
+    pub fn save<F: NorFlash>(&mut self, flash: &mut F, payload: &[u8]) -> Result<(), StoreError> {
+        assert!(payload.len() <= MAX_PAYLOAD, "record payload too large");
+        let mut buf = [0u8; BUF];
+        buf[HEADER..HEADER + payload.len()].copy_from_slice(payload);
+        self.0.write(flash, &mut buf, payload.len())
+    }
+
+    /// Erase every record (factory reset).
+    pub fn wipe<F: NorFlash>(&mut self, flash: &mut F) -> Result<(), StoreError> {
+        self.0.wipe(flash)
+    }
+}
+
 pub struct SettingsStore(Log);
 
 impl SettingsStore {
@@ -322,6 +357,41 @@ pub(crate) mod tests {
             hostname: str32(n),
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn record_log_keeps_newest_and_ignores_other_magic() {
+        let mut f = MemFlash::new(4 * 4096);
+        // A settings record from another log shares the region format but not the magic.
+        SettingsStore::load(&mut f)
+            .unwrap()
+            .0
+            .save(&mut f, &named("x"))
+            .unwrap();
+        let mut newest = None;
+        let mut log = RecordLog::load(&mut f, *b"DSH1", |p| {
+            newest = Some(p.to_vec());
+            true
+        })
+        .unwrap();
+        assert_eq!(newest, None);
+        for payload in [&b"one"[..], b"second", b""] {
+            log.save(&mut f, payload).unwrap();
+        }
+        let mut seen = std::vec::Vec::new();
+        RecordLog::load(&mut f, *b"DSH1", |p| {
+            seen.push(p.to_vec());
+            p != b"second" // refuse one record: the newest accepted one wins
+        })
+        .unwrap();
+        let mut newest = None;
+        RecordLog::load(&mut f, *b"DSH1", |p| {
+            newest = Some(p.to_vec());
+            true
+        })
+        .unwrap();
+        assert_eq!(newest.as_deref(), Some(&b""[..]));
+        assert!(seen.iter().any(|p| p == b"one"));
     }
 
     #[test]
