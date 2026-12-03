@@ -107,12 +107,17 @@ pub fn rom_image(elf: &Elf, flash_size: u32, chip: Chip) -> Result<Vec<u8>> {
 
 pub fn app_image(elf: &Elf, version: &str, chip: Chip) -> Result<Vec<u8>> {
     use embassy_boot_esp::image;
-    image::build(
+    let img = image::build(
         chip.image_chip(),
         chip.memory_map(),
         elf.entry,
         version,
         &elf.segments,
     )
-    .map_err(|e| anyhow::anyhow!("cannot build app image: {e:?}"))
+    .map_err(|e| anyhow::anyhow!("cannot build app image: {e:?}"))?;
+    // Run the bootloader's own checks now (e.g. the S3's shared-MMU rule), so an image it would
+    // refuse fails the build instead of the boot.
+    image::inspect(&img, img.len() as u32, chip.image_chip(), chip.memory_map())
+        .map_err(|e| anyhow::anyhow!("built app image fails the bootloader's checks: {e:?}"))?;
+    Ok(img)
 }

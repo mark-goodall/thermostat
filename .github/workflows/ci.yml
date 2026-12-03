@@ -20,8 +20,61 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy -p thermostat-core -p embassy-boot-esp -p xtask --all-targets --features embassy-boot-esp/std -- -D warnings
-      - run: cargo test -p thermostat-core -p embassy-boot-esp -p xtask --features embassy-boot-esp/std
+      - run: cargo clippy -p thermostat-core -p embassy-boot-esp -p xtask -p dashboard-core --all-targets --features embassy-boot-esp/std -- -D warnings
+      - run: cargo test -p thermostat-core -p embassy-boot-esp -p xtask -p dashboard-core --features embassy-boot-esp/std
+
+  dashboard-ui:
+    name: Dashboard UI (desktop build, render)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Slint's desktop text stack links fontconfig.
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
+      - run: cargo clippy -p dashboard-ui --features desktop --all-targets -- -D warnings
+      - run: cargo test -p dashboard-ui --features desktop
+      # Render the screen from saved statuses with the panel's software renderer (no window).
+      - name: Render the screen
+        run: |
+          mkdir -p target/dashboard-render
+          for s in dual single; do
+            cargo run -q -p dashboard-ui --features desktop --bin dashboard-desktop -- \
+              --thermostat thermostat.local \
+              --status-file crates/dashboard-core/testdata/status-$s.json \
+              --png target/dashboard-render/$s.png
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-render
+          path: target/dashboard-render/
+
+  dashboard-firmware:
+    name: Dashboard firmware build (ESP32-S3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: esp-rs/xtensa-toolchain@v1.5
+        # espup looks up releases through the GitHub API; unauthenticated calls
+        # from shared runners hit the rate limit and the install fails.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          default: false
+          buildtargets: esp32s3
+          ldproxy: false
+          version: 1.97.0.0
+      - uses: Swatinem/rust-cache@v2
+      # Also builds the ESP32-S3 bootloader; the build checks the image as the bootloader will.
+      - run: cargo xtask build --release --board dashboard
+      - run: cargo xtask image-info target/images/dashboard/dashboard.img
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-dashboard
+          path: target/images/dashboard/
 
   firmware:
     name: Firmware build (${{ matrix.target }}, ${{ matrix.board }} board)
