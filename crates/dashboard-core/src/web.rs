@@ -58,6 +58,9 @@ pub struct DeviceStatus {
     pub touch_events: u32,
     pub touch_errors: u32,
     pub last_touch: Option<(u16, u16)>,
+    /// Touch interrupts (TP_INT falling edges), and reads of the controller they led to.
+    pub touch_interrupts: u32,
+    pub touch_reads: u32,
     /// The SD card log: e.g. "SDHC 31.9 GB, 1440 readings logged", or why it isn't logging.
     pub sd: String<64>,
     /// Readings in the zones' two-hour plots.
@@ -591,11 +594,13 @@ fn status_json(
     write!(
         w,
         ",\"zones\":{zones},\"heap_free\":{},\"sd\":\"{}\",\"plot_readings\":{},\"backlight\":{},\
-\"touch\":{{\"events\":{},\"errors\":{},\"last\":",
+\"touch\":{{\"interrupts\":{},\"reads\":{},\"events\":{},\"errors\":{},\"last\":",
         st.heap_free,
         Escape(&st.sd),
         st.plot_readings,
         st.backlight,
+        st.touch_interrupts,
+        st.touch_reads,
         st.touch_events,
         st.touch_errors
     )?;
@@ -920,7 +925,7 @@ mod tests {
             body,
             "{\"version\":\"0.1.0@dashboard\",\"uptime_s\":0,\"provisioned\":true,\"network\":\"wifi 192.168.88.60\",\
 \"thermostat\":\"thermostat\",\"updated\":\"19:06\",\"error\":\"unreachable\",\"zones\":2,\"heap_free\":0,\
-\"sd\":\"SDHC 31.9 GB, 3 readings logged\",\"plot_readings\":0,\"backlight\":40,\"touch\":{\"events\":0,\"errors\":0,\"last\":null}}"
+\"sd\":\"SDHC 31.9 GB, 3 readings logged\",\"plot_readings\":0,\"backlight\":40,\"touch\":{\"interrupts\":0,\"reads\":0,\"events\":0,\"errors\":0,\"last\":null}}"
         );
         let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
         assert!(page.contains("<td>SD card</td><td>SDHC 31.9 GB, 3 readings logged</td>"));

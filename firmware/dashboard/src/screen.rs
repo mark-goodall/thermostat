@@ -1,7 +1,8 @@
 //! The JC3248W535's panel and touch, driven by Slint.
 //!
 //! Pins (from the axs15231b driver, which was developed on this board): QSPI CS 45, SCK 47,
-//! D0-D3 21/48/40/39, backlight 1 (active high); touch I2C SDA 4, SCL 8, address 0x3B. The
+//! D0-D3 21/48/40/39, backlight 1 (active high); touch I2C SDA 4, SCL 8, address 0x3B, interrupt
+//! TP_INT on GPIO 3 (see `touch_int`; the controller is read only after it fires). The
 //! driver's examples reset the touch controller from GPIO 12, but on this board that is the SD
 //! card's clock; the controller works without the reset.
 //!
@@ -45,6 +46,8 @@ use static_cell::StaticCell;
 /// event's position (x << 16 | y, in the UI's landscape coordinates).
 pub static TOUCH_EVENTS: AtomicU32 = AtomicU32::new(0);
 pub static TOUCH_ERRORS: AtomicU32 = AtomicU32::new(0);
+/// Reads of the touch controller: none while nobody touches the screen.
+pub static TOUCH_READS: AtomicU32 = AtomicU32::new(0);
 pub static LAST_TOUCH: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The panel, natively (portrait).
@@ -218,8 +221,15 @@ impl Screen {
         }
     }
 
-    /// Feed touch to Slint. Returns whether a touch event arrived.
+    /// Whether a finger is down, as far as the touch driver knows: keep reading until it lifts.
+    pub fn finger_down(&self) -> bool {
+        self.touch.state().pressed
+    }
+
+    /// Read the touch controller and feed what it reports to Slint. Returns whether a touch event
+    /// arrived. Called after TP_INT fires, and while a finger is down.
     pub fn poll_touch(&mut self) -> bool {
+        TOUCH_READS.fetch_add(1, Ordering::Relaxed);
         let event = match self.touch.update() {
             Ok(Some(e)) => e,
             Ok(None) => return false,

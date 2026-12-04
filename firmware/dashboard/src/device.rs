@@ -258,6 +258,9 @@ impl Platform for Handle {
             heap_free: esp_alloc::HEAP.free(),
             touch_events: crate::screen::TOUCH_EVENTS.load(core::sync::atomic::Ordering::Relaxed),
             touch_errors: crate::screen::TOUCH_ERRORS.load(core::sync::atomic::Ordering::Relaxed),
+            touch_interrupts: crate::touch_int::INTERRUPTS
+                .load(core::sync::atomic::Ordering::Relaxed),
+            touch_reads: crate::screen::TOUCH_READS.load(core::sync::atomic::Ordering::Relaxed),
             last_touch: match crate::screen::LAST_TOUCH.load(core::sync::atomic::Ordering::Relaxed)
             {
                 u32::MAX => None,

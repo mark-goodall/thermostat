@@ -20,6 +20,7 @@ mod mdns;
 mod net;
 mod screen;
 mod sd;
+mod touch_int;
 mod web;
 
 use core::cell::RefCell;
@@ -29,6 +30,7 @@ use dashboard_ui::slint::ComponentHandle;
 use embassy_boot_esp::partition::{self, BootPartitions};
 use embassy_embedded_hal::flash::partition::BlockingPartition;
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::clock::CpuClock;
@@ -156,6 +158,7 @@ async fn main(spawner: Spawner) -> ! {
     let stack = net::start(&spawner, peripherals.WIFI, dev).await;
     spawner.spawn(mdns::task(stack, dev).unwrap());
     spawner.spawn(fetch::task(stack, dev, sd_log).unwrap());
+    spawner.spawn(touch_int::task(peripherals.GPIO3).unwrap());
     for _ in 0..web::TASKS {
         spawner.spawn(web::task(stack, dev).unwrap());
     }
@@ -189,6 +192,7 @@ async fn main(spawner: Spawner) -> ! {
     // The screen, and the supervisor jobs the thermostat runs in its own loop.
     let mut shown_generation = None;
     let mut shown_dark: Option<bool> = None;
+    let mut touch_pending = false;
     let mut up_since: Option<Instant> = None;
     let mut confirmed = boot == BootState::Booted;
     loop {
@@ -206,7 +210,14 @@ async fn main(spawner: Spawner) -> ! {
             });
         }
         dashboard_ui::slint::platform::update_timers_and_animations();
-        screen.poll_touch();
+        // Read the touch controller when TP_INT has fired, and while a finger is down (its release
+        // only shows as empty reads); otherwise leave the I2C bus alone.
+        if core::mem::take(&mut touch_pending)
+            || touch_int::TOUCHED.try_take().is_some()
+            || screen.finger_down()
+        {
+            screen.poll_touch();
+        }
 
         // Lit by its schedule, or for 30 s after a touch; at the brightness set, in the colours set.
         let (mode, brightness, dark) =
@@ -254,6 +265,14 @@ async fn main(spawner: Spawner) -> ! {
             Timer::after(Duration::from_millis(700)).await;
             esp_hal::system::software_reset();
         }
-        Timer::after(Duration::from_millis(20)).await;
+        // The next pass in 20 ms (Slint's timers and animations), or at once on a touch.
+        if let Either::Second(()) = select(
+            Timer::after(Duration::from_millis(20)),
+            touch_int::TOUCHED.wait(),
+        )
+        .await
+        {
+            touch_pending = true;
+        }
     }
 }
