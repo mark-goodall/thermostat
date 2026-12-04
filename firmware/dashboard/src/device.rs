@@ -12,7 +12,8 @@ use dashboard_core::web::{DeviceStatus, Discovered, Platform};
 use embassy_boot_esp::updater::{BootStatus, UpdateError, Updater};
 use embassy_embedded_hal::flash::partition::BlockingPartition;
 use embassy_sync::blocking_mutex::Mutex;
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant};
 use esp_storage::FlashStorage;
 use heapless::{String, Vec};
@@ -28,6 +29,10 @@ pub const VERSION: &str = match option_env!("DASHBOARD_VERSION") {
 pub const BOARD: &str = "dashboard";
 /// An update that has been silent this long no longer blocks a new one.
 const OTA_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wakes the screen loop when something it shows or acts on changes: a new status, saved
+/// settings, a reboot request. Otherwise it sleeps (see `main`).
+pub static SCREEN_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub type Flash = Mutex<NoopRawMutex, RefCell<FlashStorage<'static>>>;
 pub type SettingsFlash = BlockingPartition<'static, NoopRawMutex, FlashStorage<'static>>;
@@ -116,6 +121,7 @@ impl Device {
             Err(f) => self.failure = Some(f),
         }
         self.status_generation = self.status_generation.wrapping_add(1);
+        SCREEN_WAKE.signal(());
     }
 
     /// A thermostat answered an mDNS browse; keep the newest address per hostname.
@@ -228,6 +234,7 @@ impl Platform for Handle {
             let n = settings.encode(&mut buf);
             d.store.save(&mut d.settings_flash, &buf[..n])?;
             d.settings.clone_from(settings);
+            SCREEN_WAKE.signal(());
             Ok(())
         })
     }
@@ -278,5 +285,6 @@ impl Platform for Handle {
 
     fn request_reboot(&mut self) {
         self.with(|d| d.reboot_requested = true);
+        SCREEN_WAKE.signal(());
     }
 }

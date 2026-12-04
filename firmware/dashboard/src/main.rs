@@ -30,7 +30,7 @@ use dashboard_ui::slint::ComponentHandle;
 use embassy_boot_esp::partition::{self, BootPartitions};
 use embassy_embedded_hal::flash::partition::BlockingPartition;
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select3};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::clock::CpuClock;
@@ -52,6 +52,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// A trial image confirms itself after the network has been up this long.
 const CONFIRM_AFTER: Duration = Duration::from_secs(10);
 const WATCHDOG_TIMEOUT: esp_hal::time::Duration = esp_hal::time::Duration::from_secs(15);
+/// The screen loop's pace while a finger is down or something animates.
+const FRAME: Duration = Duration::from_millis(20);
+/// Its longest sleep otherwise: it still feeds the watchdog and follows the screen schedule.
+const IDLE_PASS: Duration = Duration::from_secs(1);
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
@@ -193,6 +197,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut shown_generation = None;
     let mut shown_dark: Option<bool> = None;
     let mut touch_pending = false;
+    let (mut passes, mut pass_window) = (0u32, Instant::now());
     let mut up_since: Option<Instant> = None;
     let mut confirmed = boot == BootState::Booted;
     loop {
@@ -265,14 +270,40 @@ async fn main(spawner: Spawner) -> ! {
             Timer::after(Duration::from_millis(700)).await;
             esp_hal::system::software_reset();
         }
-        // The next pass in 20 ms (Slint's timers and animations), or at once on a touch.
-        if let Either::Second(()) = select(
-            Timer::after(Duration::from_millis(20)),
+        // Sleep until there is something to do: a touch, a new status or settings (SCREEN_WAKE),
+        // Slint's next timer, the woken screen's timeout; frame by frame only while a finger is
+        // down or something animates; and at least once a second, for the watchdog and the
+        // screen schedule.
+        let mut sleep = IDLE_PASS;
+        if screen.finger_down() || ui.window().has_active_animations() {
+            sleep = FRAME;
+        }
+        if let Some(d) = dashboard_ui::slint::platform::duration_until_next_timer_update() {
+            sleep = sleep.min(Duration::from_micros(d.as_micros() as u64));
+        }
+        if lit
+            && !mode.on_by_default(clock::minute_of_day())
+            && let Some(touched) = screen.last_touch_ms()
+        {
+            let off_at = touched + dashboard_core::screen::IDLE_MS;
+            sleep = sleep.min(Duration::from_millis(
+                off_at.saturating_sub(Instant::now().as_millis()),
+            ));
+        }
+        passes += 1;
+        if pass_window.elapsed() >= Duration::from_secs(60) {
+            log::info!("screen loop: {passes} passes in the last minute");
+            (passes, pass_window) = (0, Instant::now());
+        }
+        match select3(
+            Timer::after(sleep),
             touch_int::TOUCHED.wait(),
+            device::SCREEN_WAKE.wait(),
         )
         .await
         {
-            touch_pending = true;
+            Either3::Second(()) => touch_pending = true,
+            Either3::First(()) | Either3::Third(()) => {}
         }
     }
 }
