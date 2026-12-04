@@ -308,6 +308,7 @@ impl Screen {
     fn render(&mut self) -> bool {
         let frame = &mut self.frame;
         let all = core::mem::take(&mut self.redraw_all);
+        let started = Instant::now();
         let drew = self.window.draw_if_needed(|renderer| {
             renderer.set_rendering_rotation(RenderingRotation::Rotate90);
             if all {
@@ -320,6 +321,7 @@ impl Screen {
             }
         });
         if drew {
+            let drawn = Instant::now();
             let bytes = BigEndianRgb565::as_bytes(&self.frame);
             if let Err(e) = self
                 .display
@@ -327,6 +329,11 @@ impl Screen {
             {
                 log::warn!("panel write failed: {e:?}");
             }
+            log::debug!(
+                "frame: drawn in {} ms, sent in {} ms",
+                (drawn - started).as_millis(),
+                drawn.elapsed().as_millis()
+            );
         }
         drew
     }

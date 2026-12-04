@@ -60,7 +60,10 @@ const IDLE_PASS: Duration = Duration::from_secs(1);
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
-    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    // 80 MHz, the lowest WiFi allows. Measured against 240 MHz: idle supply current 0.08 A from
+    // 0.11 A; a small redraw 23-25 ms from 18-20 ms, a full one 242 ms from 113 ms (drawing into
+    // the PSRAM frame is the bound); sending a frame 27 ms either way (SPI runs off APB).
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::_80MHz));
     esp_alloc::heap_allocator!(size: 96 * 1024);
     // Octal or quad PSRAM, detected; its whole size becomes a second heap region.
     esp_alloc::psram_allocator!(peripherals.PSRAM, esp_hal::psram);
