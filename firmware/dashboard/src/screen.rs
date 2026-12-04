@@ -8,6 +8,9 @@
 //! The panel is 320x480 portrait and can neither rotate nor take partial windows, so Slint renders
 //! the 480x320 landscape UI rotated straight into a full 320x480 frame in PSRAM (big-endian RGB565,
 //! the panel's byte order), and the whole frame is sent after each redraw (~25 ms at 40 MHz).
+//!
+//! The backlight is dimmed by PWM (LEDC, 20 kHz). While it is off, nothing is drawn or sent, and
+//! a touch only wakes the screen: the press that wakes it reaches no button.
 
 extern crate alloc;
 
@@ -15,7 +18,7 @@ use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use axs15231b::touch::{Axs15231bTouch, TouchEvent};
 use axs15231b::{Axs15231b, Rotation};
@@ -27,11 +30,16 @@ use dashboard_ui::slint::platform::{PointerEventButton, WindowEvent};
 use dashboard_ui::slint::{LogicalPosition, PhysicalSize};
 use embassy_time::Instant;
 use esp_hal::dma::DmaTxBuf;
+use esp_hal::gpio::DriveMode;
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::i2c::master::I2c;
+use esp_hal::ledc::channel::{self, Channel, ChannelIFace};
+use esp_hal::ledc::timer::{self, Timer, TimerIFace};
+use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
 use esp_hal::spi::Mode;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::time::Rate;
+use static_cell::StaticCell;
 
 /// Touch diagnostics, reported in `/api/status`: events read, failed reads, and the last
 /// event's position (x << 16 | y, in the UI's landscape coordinates).
@@ -54,6 +62,7 @@ pub struct Pins<'d> {
     pub d2: esp_hal::peripherals::GPIO40<'d>,
     pub d3: esp_hal::peripherals::GPIO39<'d>,
     pub backlight: esp_hal::peripherals::GPIO1<'d>,
+    pub ledc: esp_hal::peripherals::LEDC<'d>,
     pub i2c: esp_hal::peripherals::I2C0<'d>,
     pub sda: esp_hal::peripherals::GPIO4<'d>,
     pub scl: esp_hal::peripherals::GPIO8<'d>,
@@ -62,10 +71,19 @@ pub struct Pins<'d> {
 pub struct Screen {
     display: Axs15231b<'static, esp_hal::Blocking>,
     touch: Axs15231bTouch<I2c<'static, esp_hal::Blocking>>,
-    _backlight: Output<'static>,
+    backlight: Channel<'static, LowSpeed>,
+    /// The backlight's duty now, in percent (0: off).
+    duty: u8,
+    /// When the panel was last touched, which keeps a woken screen lit.
+    last_touch: Option<Instant>,
+    /// Ignore touch until the finger lifts: the press that woke the screen.
+    swallowing: bool,
     frame: Vec<BigEndianRgb565>,
     pub window: Rc<MinimalSoftwareWindow>,
 }
+
+/// The backlight's duty in percent (0: off), for `/api/status`.
+pub static BACKLIGHT: AtomicU8 = AtomicU8::new(0);
 
 /// Slint's view of the device: one window, and time from embassy.
 struct Platform {
@@ -140,13 +158,60 @@ impl Screen {
         }))
         .expect("slint platform");
 
+        // Backlight PWM, off until the first frame is on the panel (see `set_backlight`). 20 kHz
+        // is above hearing and flicker; 10 bits leave room for 1 % steps.
+        let mut ledc = Ledc::new(p.ledc);
+        ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
+        static TIMER: StaticCell<Timer<'static, LowSpeed>> = StaticCell::new();
+        let timer = TIMER.init(ledc.timer::<LowSpeed>(timer::Number::Timer0));
+        timer
+            .configure(timer::config::Config {
+                duty: timer::config::Duty::Duty10Bit,
+                clock_source: timer::LSClockSource::APBClk,
+                frequency: Rate::from_khz(20),
+            })
+            .expect("backlight timer");
+        let mut backlight = ledc.channel(channel::Number::Channel0, p.backlight);
+        backlight
+            .configure(channel::config::Config {
+                timer: &*timer,
+                duty_pct: 0,
+                drive_mode: DriveMode::PushPull,
+            })
+            .expect("backlight channel");
+
         Screen {
             display,
             touch,
-            // Backlight on once the panel shows something sensible.
-            _backlight: Output::new(p.backlight, Level::High, OutputConfig::default()),
+            backlight,
+            duty: 0,
+            last_touch: None,
+            swallowing: false,
             frame: vec![BigEndianRgb565::default(); PANEL_WIDTH * PANEL_HEIGHT],
             window,
+        }
+    }
+
+    /// Whether the backlight is on.
+    pub fn lit(&self) -> bool {
+        self.duty > 0
+    }
+
+    /// When the panel was last touched (by `Instant`, in milliseconds since start).
+    pub fn last_touch_ms(&self) -> Option<u64> {
+        self.last_touch.map(|t| t.as_millis())
+    }
+
+    /// Set the backlight: `percent` of full, or 0 for off.
+    fn set_backlight(&mut self, percent: u8) {
+        if percent != self.duty {
+            if let Err(e) = self.backlight.set_duty(percent.min(100)) {
+                log::warn!("backlight: {e:?}");
+                return;
+            }
+            log::info!("backlight {percent}%");
+            self.duty = percent;
+            BACKLIGHT.store(percent, Ordering::Relaxed);
         }
     }
 
@@ -173,6 +238,17 @@ impl Screen {
         } else {
             log::info!("touch {kind} at {},{}", p.x, p.y);
         }
+        self.last_touch = Some(Instant::now());
+        // A press on a dark screen only wakes it; the rest of that touch is ignored too.
+        if matches!(event, TouchEvent::Down(_)) && !self.lit() {
+            self.swallowing = true;
+        }
+        if self.swallowing {
+            if matches!(event, TouchEvent::Up(_)) {
+                self.swallowing = false;
+            }
+            return true;
+        }
         let at = |p: axs15231b::touch::TouchPoint| LogicalPosition::new(p.x as f32, p.y as f32);
         let event = match event {
             TouchEvent::Down(p) => WindowEvent::PointerPressed {
@@ -196,8 +272,21 @@ impl Screen {
         true
     }
 
+    /// Show the screen at `backlight` percent, or turn it off (0). While lit, Slint's changes are
+    /// drawn and sent first, so the backlight never comes on over a stale frame; while off, nothing
+    /// is drawn (the changes wait). Returns whether it drew.
+    pub fn update(&mut self, backlight: u8) -> bool {
+        if backlight == 0 {
+            self.set_backlight(0);
+            return false;
+        }
+        let drew = self.render();
+        self.set_backlight(backlight);
+        drew
+    }
+
     /// Redraw if Slint has changes, and send the frame. Returns whether it drew.
-    pub fn render(&mut self) -> bool {
+    fn render(&mut self) -> bool {
         let frame = &mut self.frame;
         let drew = self.window.draw_if_needed(|renderer| {
             renderer.set_rendering_rotation(RenderingRotation::Rotate90);

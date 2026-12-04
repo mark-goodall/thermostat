@@ -61,7 +61,7 @@ impl TargetPixel for BigEndianRgb565 {
 /// The plot area of a zone's plot screen, in pixels.
 pub const PLOT_AREA: plot::Area = plot::Area {
     width: 428.0,
-    height: 250.0,
+    height: 244.0,
 };
 
 /// Fill the screen from the last status read (kept on screen after a failed fetch), the latest

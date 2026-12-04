@@ -1,6 +1,13 @@
 // The dashboard's screen: one dial per thermostat zone, from Mark's prototype
 // (thermostat-dashboard-proto/ui/app-window.slint). 480x320 landscape.
-import { Button, VerticalBox } from "std-widgets.slint";
+import { Button, VerticalBox, Palette } from "std-widgets.slint";
+
+// Colours that differ between light and dark mode (the std-widgets follow Palette themselves).
+global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> grid: dark ? #3a3a3a : #d8d8d8;
+    out property <color> setpoint: dark ? #a8a8a8 : #707070;
+}
 
 component PieChartFill inherits Path {
     in property <float> thickness;
@@ -83,7 +90,7 @@ component Thermostat inherits VerticalBox {
     }
 
     Text {
-        height: 20px;
+        height: 22px;
         horizontal-alignment: center;
         text: root.name;
     }
@@ -116,10 +123,25 @@ component Thermostat inherits VerticalBox {
             start: root.pie-start;
         }
 
-        Text {
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            text: "\{root.temperature-text}\n\{root.set-point-text}\n\{root.text}";
+        // The current temperature larger, over the setpoint and state. (Not bold: the software
+        // renderer only embeds the regular weight of the build machine's font.)
+        VerticalLayout {
+            alignment: center;
+            Text {
+                horizontal-alignment: center;
+                font-size: 22px;
+                text: root.temperature-text;
+            }
+
+            Text {
+                horizontal-alignment: center;
+                text: root.set-point-text;
+            }
+
+            Text {
+                horizontal-alignment: center;
+                text: root.text;
+            }
         }
 
         TouchArea {
@@ -130,7 +152,7 @@ component Thermostat inherits VerticalBox {
     }
 
     Button {
-        height: 30px;
+        height: 34px;
         text: root.boosting ? "Cancel boost" : "Boost";
         clicked => {
             root.boost(!root.boosting);
@@ -179,16 +201,15 @@ component PlotScreen inherits Rectangle {
     callback close();
 
     property <length> left: 40px;
-    property <length> top: 32px;
-    property <length> label-height: 14px;
+    property <length> top: 34px;
+    property <length> label-height: 16px;
 
     Text {
         x: 8px;
         y: 4px;
-        height: 22px;
+        height: 24px;
         vertical-alignment: center;
-        font-size: 16px;
-        font-weight: 700;
+        font-size: 19px;
         text: root.plot.name;
     }
 
@@ -196,10 +217,10 @@ component PlotScreen inherits Rectangle {
         x: 120px;
         y: 4px;
         width: root.width - self.x - 8px;
-        height: 22px;
+        height: 24px;
         vertical-alignment: center;
         horizontal-alignment: right;
-        font-size: 13px;
+        font-size: 15px;
         text: root.plot.summary;
     }
 
@@ -210,7 +231,7 @@ component PlotScreen inherits Rectangle {
             y: root.top + (35 - c) / 25 * root.plot-height;
             width: root.plot-width;
             height: 1px;
-            background: #d8d8d8;
+            background: Theme.grid;
         }
 
         Text {
@@ -220,7 +241,7 @@ component PlotScreen inherits Rectangle {
             height: root.label-height;
             horizontal-alignment: right;
             vertical-alignment: center;
-            font-size: 11px;
+            font-size: 13px;
             text: "\{c}°";
         }
     }
@@ -232,7 +253,7 @@ component PlotScreen inherits Rectangle {
             y: root.top;
             width: 1px;
             height: root.plot-height;
-            background: #d8d8d8;
+            background: Theme.grid;
         }
 
         Text {
@@ -241,7 +262,7 @@ component PlotScreen inherits Rectangle {
             width: 40px;
             height: root.label-height;
             horizontal-alignment: center;
-            font-size: 11px;
+            font-size: 13px;
             text: tick.text;
         }
     }
@@ -265,7 +286,7 @@ component PlotScreen inherits Rectangle {
         viewbox-width: root.plot-width / 1px;
         viewbox-height: root.plot-height / 1px;
         commands: root.plot.setpoint;
-        stroke: #707070;
+        stroke: Theme.setpoint;
         stroke-width: 1.5px;
     }
 
@@ -293,11 +314,11 @@ component PlotScreen inherits Rectangle {
 
     Text {
         x: 0px;
-        y: root.height - 15px;
+        y: root.height - 16px;
         width: root.width - 8px;
-        height: 14px;
+        height: 15px;
         horizontal-alignment: right;
-        font-size: 10px;
+        font-size: 12px;
         color: #808080;
         text: "Last 2 hours. Tap to go back";
     }
@@ -312,6 +333,8 @@ component PlotScreen inherits Rectangle {
 export component AppWindow inherits Window {
     width: 480px;
     height: 320px;
+    // A size up from the style's 14px, for reading across a room.
+    default-font-size: 16px;
 
     in property <[State]> thermostats: [];
     // Which thermostat is shown and when it last replied, or why it can't be reached.
@@ -321,9 +344,18 @@ export component AppWindow inherits Window {
     in property <[Tick]> ticks: [];
     // The plot area's size, which the plot's path commands were drawn for.
     in property <length> plot-width: 428px;
-    in property <length> plot-height: 250px;
+    in property <length> plot-height: 244px;
     // The zone whose plot is open (its position in thermostats), or -1 for the dials.
     in-out property <int> plot-zone: -1;
+    // Dark colours (the dashboard's "Dark mode" setting).
+    in property <bool> dark: false;
+
+    init => {
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    changed dark => {
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
 
     // Boost a zone (on) or cancel its boost (off).
     callback boost(int, bool);
@@ -352,7 +384,7 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 1;
                 name: thermostat.name;
                 brush: @linear-gradient(0deg, #FF5C00, #FF3122);
-                bg: @linear-gradient(0deg, #333333, #333333);
+                bg: Theme.dark ? #3c3c3c : #333333;
                 sp: @linear-gradient(0deg, #666666, #666666);
                 temperature: thermostat.temperature;
                 set-point: thermostat.set-point;
@@ -372,9 +404,9 @@ export component AppWindow inherits Window {
         }
 
         Text {
-            height: 16px;
+            height: 18px;
             horizontal-alignment: center;
-            font-size: 11px;
+            font-size: 14px;
             text: root.status-text;
         }
     }

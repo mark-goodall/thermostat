@@ -7,6 +7,8 @@
 use heapless::String;
 use thermostat_core::auth::PasswordHash;
 
+use crate::screen::ScreenMode;
+
 /// Record magic in the settings partition.
 pub const MAGIC: [u8; 4] = *b"DSH1";
 
@@ -27,7 +29,16 @@ pub struct Settings {
     pub thermostat: Str64,
     /// The thermostat's admin password, sent (HTTP Basic) only with Boost. Stored as it is.
     pub thermostat_password: Str64,
+    /// Dark colours on the screen.
+    pub dark: bool,
+    /// Backlight brightness while lit, in percent ([`MIN_BRIGHTNESS`] to 100).
+    pub brightness: u8,
+    /// When the screen is lit without a tap.
+    pub screen: ScreenMode,
 }
+
+/// Dimmest backlight setting: low enough for a dark room, but still readable.
+pub const MIN_BRIGHTNESS: u8 = 5;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -38,6 +49,9 @@ impl Default for Settings {
             admin_hash: None,
             thermostat: String::new(),
             thermostat_password: String::new(),
+            dark: false,
+            brightness: 100,
+            screen: ScreenMode::AlwaysOn,
         }
     }
 }
@@ -49,10 +63,14 @@ mod tag {
     pub const ADMIN_HASH: u8 = 4;
     pub const THERMOSTAT: u8 = 5;
     pub const THERMOSTAT_PASSWORD: u8 = 6;
+    pub const DARK: u8 = 7;
+    pub const BRIGHTNESS: u8 = 8;
+    pub const SCREEN: u8 = 9;
 }
 
 /// Largest encoded record.
-pub const MAX_ENCODED: usize = 6 * 3 + 32 + 32 + 32 + PasswordHash::ENCODED_LEN + 64 + 64;
+pub const MAX_ENCODED: usize =
+    9 * 3 + 32 + 32 + 32 + PasswordHash::ENCODED_LEN + 64 + 64 + 1 + 1 + 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
@@ -87,6 +105,9 @@ impl Settings {
             tag::THERMOSTAT_PASSWORD,
             self.thermostat_password.as_bytes(),
         );
+        field(tag::DARK, &[self.dark as u8]);
+        field(tag::BRIGHTNESS, &[self.brightness]);
+        field(tag::SCREEN, &self.screen.to_bytes());
         pos
     }
 
@@ -116,6 +137,15 @@ impl Settings {
                 }
                 tag::THERMOSTAT => s.thermostat = text(v)?,
                 tag::THERMOSTAT_PASSWORD => s.thermostat_password = text(v)?,
+                tag::DARK => match v {
+                    [b @ (0 | 1)] => s.dark = *b == 1,
+                    _ => return Err(DecodeError::BadValue),
+                },
+                tag::BRIGHTNESS => match v {
+                    [b @ MIN_BRIGHTNESS..=100] => s.brightness = *b,
+                    _ => return Err(DecodeError::BadValue),
+                },
+                tag::SCREEN => s.screen = ScreenMode::from_bytes(v).ok_or(DecodeError::BadValue)?,
                 _ => {}
             }
         }
@@ -169,7 +199,31 @@ mod tests {
             }),
             thermostat: String::try_from("thermostat").unwrap(),
             thermostat_password: String::try_from("s3cr\u{e9}t").unwrap(),
+            dark: true,
+            brightness: 40,
+            screen: ScreenMode::Scheduled {
+                on: 7 * 60,
+                off: 23 * 60,
+            },
         }
+    }
+
+    #[test]
+    fn records_from_before_the_screen_settings_decode_with_defaults() {
+        // As 0.1.5 wrote them: tags 1 to 6 only.
+        let mut buf = [0u8; MAX_ENCODED];
+        let n = full().encode(&mut buf);
+        let old = &buf[..n - (4 + 4 + 8)];
+        let s = Settings::decode(old).unwrap();
+        assert_eq!(s.thermostat_password, full().thermostat_password);
+        assert_eq!(
+            (s.dark, s.brightness, s.screen),
+            (false, 100, ScreenMode::AlwaysOn)
+        );
+        assert_eq!(
+            Settings::decode(&[8, 1, 0, 101]),
+            Err(DecodeError::BadValue)
+        );
     }
 
     #[test]

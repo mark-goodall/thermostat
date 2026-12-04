@@ -13,6 +13,7 @@
 
 extern crate alloc;
 
+mod clock;
 mod device;
 mod fetch;
 mod mdns;
@@ -169,6 +170,7 @@ async fn main(spawner: Spawner) -> ! {
         d2: peripherals.GPIO40,
         d3: peripherals.GPIO39,
         backlight: peripherals.GPIO1,
+        ledc: peripherals.LEDC,
         i2c: peripherals.I2C0,
         sda: peripherals.GPIO4,
         scl: peripherals.GPIO8,
@@ -204,7 +206,24 @@ async fn main(spawner: Spawner) -> ! {
         }
         dashboard_ui::slint::platform::update_timers_and_animations();
         screen.poll_touch();
-        screen.render();
+
+        // Lit by its schedule, or for 30 s after a touch; at the brightness set, in the colours set.
+        let (mode, brightness, dark) =
+            dev.with(|d| (d.settings.screen, d.settings.brightness, d.settings.dark));
+        if ui.get_dark() != dark {
+            ui.set_dark(dark);
+        }
+        let lit = dashboard_core::screen::lit(
+            mode,
+            clock::minute_of_day(),
+            Instant::now().as_millis(),
+            screen.last_touch_ms(),
+        );
+        if screen.lit() && !lit {
+            // Back to the dials, for whoever wakes it next.
+            ui.set_plot_zone(-1);
+        }
+        screen.update(if lit { brightness } else { 0 });
 
         if !confirmed {
             if stack.config_v4().is_some() {

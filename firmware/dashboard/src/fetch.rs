@@ -106,7 +106,7 @@ fn record(dev: Handle, log: &mut Option<Log>, loaded: &mut bool, status: &Status
     let Some(sample) = Sample::from_status(status) else {
         return; // the thermostat has no time yet
     };
-    Log::set_time(sample.time);
+    crate::clock::set(sample.time);
     if !*loaded {
         *loaded = true;
         if let Some(log) = log.as_mut() {

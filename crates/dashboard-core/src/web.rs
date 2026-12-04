@@ -26,7 +26,8 @@ use thermostat_core::webkit::{
     self, Notice, error, notice, read_form, receive_update, redirect, respond,
 };
 
-use crate::settings::{Settings, Target, target};
+use crate::screen::{self, ScreenMode};
+use crate::settings::{MIN_BRIGHTNESS, Settings, Target, target};
 use crate::status::Status;
 use crate::view::{self, Failure};
 
@@ -61,6 +62,8 @@ pub struct DeviceStatus {
     pub sd: String<64>,
     /// Readings in the zones' two-hour plots.
     pub plot_readings: usize,
+    /// The backlight now, in percent; 0 while the screen is off.
+    pub backlight: u8,
 }
 
 /// What the web UI needs from the device.
@@ -356,6 +359,8 @@ fn apply_settings<P: Platform>(
         s.thermostat_password = tp;
     }
 
+    apply_screen(s, form)?;
+
     let new_pass = field("new_password")?;
     if !new_pass.is_empty() {
         check_new_password(&new_pass, &field("new_password2")?)?;
@@ -363,6 +368,72 @@ fn apply_settings<P: Platform>(
         p.sessions(|ss| ss.clear());
     }
     Ok(())
+}
+
+/// The Screen part of the settings form (left as they are if the form has no Screen section).
+fn apply_screen(s: &mut Settings, form: &str) -> Result<(), &'static str> {
+    let field = |name: &str| http::form_field::<16>(form, name).ok_or("A field is too long.");
+    let mode = field("screen_mode")?;
+    if mode.is_empty() {
+        return Ok(());
+    }
+    s.dark = http::form_value(form, "dark").is_some();
+    let brightness = field("brightness")?;
+    s.brightness = match brightness.parse::<u8>() {
+        Ok(b @ MIN_BRIGHTNESS..=100) => b,
+        _ => return Err("Brightness is 5 to 100 %."),
+    };
+    s.screen = match mode.as_str() {
+        "on" => ScreenMode::AlwaysOn,
+        "tap" => ScreenMode::TapToWake,
+        "schedule" => {
+            let on = screen::parse_hh_mm(&field("screen_on")?);
+            let off = screen::parse_hh_mm(&field("screen_off")?);
+            match (on, off) {
+                (Some(on), Some(off)) => ScreenMode::Scheduled { on, off },
+                _ => return Err("Screen on and off times are HH:MM."),
+            }
+        }
+        _ => return Err("Unknown screen mode."),
+    };
+    Ok(())
+}
+
+fn screen_fieldset(w: &mut BufWriter<'_>, s: &Settings) -> core::fmt::Result {
+    let (on, off) = match s.screen {
+        ScreenMode::Scheduled { on, off } => (on, off),
+        _ => (7 * 60, 23 * 60),
+    };
+    let selected = |m: &ScreenMode| {
+        if core::mem::discriminant(m) == core::mem::discriminant(&s.screen) {
+            " selected"
+        } else {
+            ""
+        }
+    };
+    write!(
+        w,
+        "<fieldset><legend>Screen</legend>\
+<label><input type=checkbox name=dark{}> Dark mode</label>\
+<label>Brightness (%)<input type=number name=brightness min={MIN_BRIGHTNESS} max=100 step=5 value={}></label>\
+<label>Normally<select name=screen_mode>\
+<option value=on{}>On</option>\
+<option value=tap{}>Off: a tap wakes it for 30 s</option>\
+<option value=schedule{}>On between the times below, otherwise off until tapped</option>\
+</select></label>\
+<label>On from<input type=time name=screen_on value=\"{:02}:{:02}\"></label>\
+<label>Off from<input type=time name=screen_off value=\"{:02}:{:02}\"></label>\
+<p><small>Times are the thermostat's local time.</small></p></fieldset>",
+        if s.dark { " checked" } else { "" },
+        s.brightness,
+        selected(&ScreenMode::AlwaysOn),
+        selected(&ScreenMode::TapToWake),
+        selected(&ScreenMode::Scheduled { on: 0, off: 0 }),
+        on / 60,
+        on % 60,
+        off / 60,
+        off % 60,
+    )
 }
 
 fn setup_form(w: &mut BufWriter<'_>, err: Option<&'static str>) -> core::fmt::Result {
@@ -424,16 +495,19 @@ fn settings_form(
         w,
         "<label>Thermostat admin password, for Boost ({}; leave empty to keep)\
 <input type=password name=thermostat_password maxlength=64 autocomplete=off></label>\
-<label><input type=checkbox name=clear_thermostat_password> Remove it</label></fieldset>\
-<fieldset><legend>Dashboard admin password</legend>\
-<label>New password (leave empty to keep)<input type=password name=new_password minlength=8 autocomplete=new-password></label>\
-<label>Repeat new password<input type=password name=new_password2 autocomplete=new-password></label></fieldset>\
-<button>Save</button></form>",
+<label><input type=checkbox name=clear_thermostat_password> Remove it</label></fieldset>",
         if s.thermostat_password.is_empty() {
             "not set"
         } else {
             "set"
         }
+    )?;
+    screen_fieldset(w, s)?;
+    w.write_str(
+        "<fieldset><legend>Dashboard admin password</legend>\
+<label>New password (leave empty to keep)<input type=password name=new_password minlength=8 autocomplete=new-password></label>\
+<label>Repeat new password<input type=password name=new_password2 autocomplete=new-password></label></fieldset>\
+<button>Save</button></form>",
     )
 }
 
@@ -446,11 +520,12 @@ fn status_page(
     write!(
         w,
         "<table><tr><td>Firmware</td><td>{}</td></tr><tr><td>Network</td><td>{}</td></tr>\
-<tr><td>Up</td><td>{} min</td></tr><tr><td>SD card</td><td>{}</td></tr>\
-<tr><td>Thermostat</td><td>{}</td></tr></table>",
+<tr><td>Up</td><td>{} min</td></tr><tr><td>Screen</td><td>{}</td></tr>\
+<tr><td>SD card</td><td>{}</td></tr><tr><td>Thermostat</td><td>{}</td></tr></table>",
         Escape(version),
         Escape(&st.network),
         st.uptime_s / 60,
+        ScreenState(st.backlight),
         Escape(&st.sd),
         if s.thermostat.is_empty() {
             String::<128>::try_from("not set: choose one under Settings").unwrap_or_default()
@@ -473,6 +548,17 @@ fn status_page(
         w.write_str("</table>")?;
     }
     Ok(())
+}
+
+struct ScreenState(u8);
+
+impl core::fmt::Display for ScreenState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            0 => f.write_str("off"),
+            b => write!(f, "on, {b} %"),
+        }
+    }
 }
 
 fn status_json(
@@ -504,11 +590,12 @@ fn status_json(
     let zones = st.shown.as_ref().map_or(0, |x| x.zones.len());
     write!(
         w,
-        ",\"zones\":{zones},\"heap_free\":{},\"sd\":\"{}\",\"plot_readings\":{},\
+        ",\"zones\":{zones},\"heap_free\":{},\"sd\":\"{}\",\"plot_readings\":{},\"backlight\":{},\
 \"touch\":{{\"events\":{},\"errors\":{},\"last\":",
         st.heap_free,
         Escape(&st.sd),
         st.plot_readings,
+        st.backlight,
         st.touch_events,
         st.touch_errors
     )?;
@@ -756,11 +843,65 @@ mod tests {
                 "hostname=d&ssid=&new_password=password2&new_password2=password3",
                 "do not match",
             ),
+            (
+                "hostname=d&ssid=&screen_mode=on&brightness=2",
+                "Brightness is 5 to 100",
+            ),
+            (
+                "hostname=d&ssid=&screen_mode=schedule&brightness=50&screen_on=7%3A00&screen_off=23%3A00",
+                "times are HH:MM",
+            ),
         ] {
             let out = run(&mut p, &post("/settings", body, BASIC));
             assert!(out.contains(msg), "{body}: {out}");
             assert_eq!(p.settings, before);
         }
+    }
+
+    #[test]
+    fn screen_settings() {
+        let mut p = provisioned();
+        let page = run(
+            &mut p,
+            &std::format!("GET /settings HTTP/1.1\r\n{BASIC}\r\n"),
+        );
+        assert!(page.contains("name=brightness min=5 max=100 step=5 value=100>"));
+        assert!(page.contains("<option value=on selected>"));
+        assert!(page.contains("name=screen_on value=\"07:00\""));
+
+        let body = "hostname=dashboard&ssid=&thermostat=&dark=on&brightness=40\
+&screen_mode=schedule&screen_on=06%3A30&screen_off=22%3A15";
+        let out = run(&mut p, &post("/settings", body, BASIC));
+        assert!(out.contains("Saved"), "{out}");
+        assert!(p.settings.dark);
+        assert_eq!(p.settings.brightness, 40);
+        assert_eq!(
+            p.settings.screen,
+            ScreenMode::Scheduled {
+                on: 6 * 60 + 30,
+                off: 22 * 60 + 15
+            }
+        );
+        let page = run(
+            &mut p,
+            &std::format!("GET /settings HTTP/1.1\r\n{BASIC}\r\n"),
+        );
+        assert!(page.contains("name=dark checked>"));
+        assert!(page.contains("<option value=schedule selected>"));
+        assert!(page.contains("name=screen_off value=\"22:15\""));
+
+        // Unticked: dark mode off. A form without the Screen section leaves it alone.
+        let body = "hostname=dashboard&ssid=&thermostat=&brightness=40&screen_mode=tap";
+        run(&mut p, &post("/settings", body, BASIC));
+        assert_eq!(
+            (p.settings.dark, p.settings.screen),
+            (false, ScreenMode::TapToWake)
+        );
+        run(
+            &mut p,
+            &post("/settings", "hostname=dashboard&ssid=&thermostat=", BASIC),
+        );
+        assert_eq!(p.settings.screen, ScreenMode::TapToWake);
     }
 
     #[test]
@@ -772,16 +913,18 @@ mod tests {
             Some(crate::status::parse(include_bytes!("../testdata/status-dual.json")).unwrap());
         p.status.failure = Some(Failure::Unreachable);
         p.status.sd = String::try_from("SDHC 31.9 GB, 3 readings logged").unwrap();
+        p.status.backlight = 40;
         let out = run(&mut p, "GET /api/status HTTP/1.1\r\n\r\n");
         let body = out.split("\r\n\r\n").nth(1).unwrap();
         assert_eq!(
             body,
             "{\"version\":\"0.1.0@dashboard\",\"uptime_s\":0,\"provisioned\":true,\"network\":\"wifi 192.168.88.60\",\
 \"thermostat\":\"thermostat\",\"updated\":\"19:06\",\"error\":\"unreachable\",\"zones\":2,\"heap_free\":0,\
-\"sd\":\"SDHC 31.9 GB, 3 readings logged\",\"plot_readings\":0,\"touch\":{\"events\":0,\"errors\":0,\"last\":null}}"
+\"sd\":\"SDHC 31.9 GB, 3 readings logged\",\"plot_readings\":0,\"backlight\":40,\"touch\":{\"events\":0,\"errors\":0,\"last\":null}}"
         );
         let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
         assert!(page.contains("<td>SD card</td><td>SDHC 31.9 GB, 3 readings logged</td>"));
+        assert!(page.contains("<td>Screen</td><td>on, 40 %</td>"));
         assert!(page.contains("No reply from thermostat, last update 19:06"));
         assert!(page.contains("<b>Upstairs</b></td><td>17.5°C</td><td>set 17.8°C</td><td>Idle"));
     }

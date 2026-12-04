@@ -13,6 +13,7 @@ pub mod client;
 pub mod fat32;
 pub mod history;
 pub mod plot;
+pub mod screen;
 pub mod settings;
 pub mod status;
 pub mod view;

@@ -8,10 +8,8 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::cell::Cell;
 use core::fmt::Write as _;
 
-use critical_section::Mutex;
 use dashboard_core::fat32;
 use dashboard_core::history::{self, History, Sample, Stamp};
 use embassy_time::Instant;
@@ -40,18 +38,12 @@ pub struct Pins {
     pub miso: esp_hal::peripherals::GPIO13<'static>,
 }
 
-/// The thermostat's last reported time and when it arrived, for file timestamps.
-static NOW: Mutex<Cell<Option<(Stamp, Instant)>>> = Mutex::new(Cell::new(None));
-
 /// File times from the thermostat's clock (local time, as FAT keeps it).
 pub struct Clock;
 
 impl TimeSource for Clock {
     fn get_timestamp(&self) -> Timestamp {
-        let now = critical_section::with(|cs| NOW.borrow(cs).get()).map(|(stamp, at)| Stamp {
-            utc: stamp.utc + at.elapsed().as_secs() as u32,
-            ..stamp
-        });
+        let now = crate::clock::now();
         let fallback = Timestamp::from_calendar(1980, 1, 1, 0, 0, 0).unwrap();
         let Some(now) = now else {
             return fallback;
@@ -188,11 +180,6 @@ fn open_log_dir(volumes: &Volumes, volume: RawVolume) -> Result<RawDirectory, Sd
 }
 
 impl Log {
-    /// Note the thermostat's time, for the times on files written from now on.
-    pub fn set_time(stamp: Stamp) {
-        critical_section::with(|cs| NOW.borrow(cs).set(Some((stamp, Instant::now()))));
-    }
-
     /// Append a reading to its day's file.
     pub fn append(&mut self, sample: &Sample) -> Result<(), SdError> {
         let mut record = [0u8; history::MAX_RECORD];
