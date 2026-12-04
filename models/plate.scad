@@ -17,7 +17,7 @@ heat_insert_radius = 3.2/2;
 translate([5.5, 5, 0]) {
     difference() {
         union() {
-            
+
             translate([-5.5, -5, 0]) {
                 difference() {
                     cube([82, 55, 3]);
@@ -36,7 +36,7 @@ translate([5.5, 5, 0]) {
                     }
                 }
             }
-            
+
             /*
             translate([0,0,pcb_risen]) {
                 difference() {
@@ -44,42 +44,42 @@ translate([5.5, 5, 0]) {
                     translate([2.5, 2.5, -0.5]) {
                         cylinder(h=10, r=1.5);
                     }
-                    
+
                     translate([2.5, pcb_width-2.5, -0.5]) {
                         cylinder(h=10, r=1.5);
                     }
-                    
+
                     translate([pcb_length - 2.5, 2.5, -0.5]) {
                         cylinder(h=10, r=1.5);
                     }
                 }
             }
             */
-            
+
             translate([2.5, 2.5, 0]) {
                 cylinder(h=pcb_risen, r=4.2);
             }
-            
+
             translate([2.5, pcb_width-2.5, 0]) {
                 cylinder(h=pcb_risen, r=4.2);
             }
-            
+
             translate([pcb_length - 2.5, 2.5, 0]) {
                 cylinder(h=pcb_risen, r=4.2);
             }
         }
-        
+
         translate([2.5, 2.5, 1.5]) {
             cylinder(h=pcb_risen, r=heat_insert_radius);
         }
-        
+
         translate([2.5, pcb_width-2.5, 1.5]) {
             cylinder(h=pcb_risen, r=heat_insert_radius);
         }
-        
+
         translate([pcb_length - 2.5, 2.5, 1.5]) {
             cylinder(h=pcb_risen, r=heat_insert_radius);
         }
-        
+
     }
 }

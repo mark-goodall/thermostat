@@ -23,6 +23,7 @@ driving the zone relay on GPIO16, with a status LED on GPIO23.
 | `crates/axs15231b` | display + touch driver for the dashboard's panel (vendored from axs15231b-esp-hal 0.5.2, see its README) |
 | `firmware/dashboard` | the dashboard firmware (ESP32-S3, see "Dashboard") |
 | `xtask` | build/flash/emulate/update tooling and the end-to-end tests |
+| `backend` | thermostat-backend: the server the thermostat publishes readings to (Python, uv; see `backend/README.md`) |
 | `tools/qemu` | patch + build script for Espressif QEMU so it can run esp-hal firmware |
 
 ## Flash layout (4 MiB)
@@ -381,8 +382,15 @@ logic, the network stack, the web server and the serial protocol. WiFi is not
 emulated: QEMU provides an Ethernet MAC instead, selected by the `qemu`
 feature. The WiFi code is compile-checked and will need checking on hardware.
 
-`.github/workflows/ci.yml` runs host tests, both firmware builds, and the QEMU
-end-to-end suite (with the patched QEMU cached).
+`.github/workflows/ci.yml` runs the pre-commit checks, host tests, the backend's
+tests, the firmware builds (thermostat and dashboard), the dashboard's desktop
+render, and the QEMU end-to-end suite (with the patched QEMU cached).
+
+pre-commit (`.pre-commit-config.yaml`) covers both halves: on commit, whitespace
+and file checks, `cargo fmt`, and for `backend/` ruff, ty and the uv lock check;
+on push, clippy and the tests for the host crates, and the backend's pytest.
+Install it once from the repository root with
+`uv run --project backend pre-commit install`.
 
 ## Hardware results (ESP32 rev 1.0, 4 MB, CH340 dev board, 2026-10-19)
 

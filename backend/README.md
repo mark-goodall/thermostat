@@ -1,6 +1,8 @@
 # thermostat-backend
 
-FastAPI server that records thermostat readings to SQLite.
+FastAPI server that records thermostat readings to SQLite. Part of the thermostat repository
+(moved in from its own repository with its history); the commands below run from this `backend/`
+directory.
 
 ## Run
 
@@ -73,13 +75,14 @@ The old server keeps working on a migrated database, so you can migrate first an
 ## Development
 
 ```sh
-uv run pytest                 # tests
-uv run pre-commit install     # once per clone: checks on commit, tests on push
-uv run pre-commit run --all-files
+uv run pytest                                      # tests
+# From the repository root (pre-commit is a dev dependency of this project):
+uv run --project backend pre-commit install        # once per clone: checks on commit, tests on push
+uv run --project backend pre-commit run --all-files
 ```
 
-The commit hooks check whitespace, YAML/TOML, private keys and large files, run ruff (lint with fixes, then format), type-check the whole project with ty (with the locked dependencies; `--frozen` stops the hook's own uv changing `uv.lock`), and check `uv.lock` matches `pyproject.toml`. The push hook runs the tests. Ruff's settings are in `pyproject.toml`.
+The hooks are the repository's (`../.pre-commit-config.yaml`). For the backend, the commit hooks check whitespace, YAML/TOML, private keys and large files, run ruff (lint with fixes, then format), type-check the whole backend with ty (with the locked dependencies; `--frozen` stops the hook's own uv changing `uv.lock`), and check `uv.lock` matches `pyproject.toml`. The push hook runs the tests. Ruff's settings are in `pyproject.toml`.
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the same commit hooks and the tests on every push to `main` and every pull request.
+GitHub Actions (`../.github/workflows/ci.yml`) runs the commit hooks (job `pre-commit`) and the tests (job `backend`) on every push to `main` and every pull request.
 
-Ruff, the uv hook and the uv in CI are pinned to set versions (ruff 0.17.6, uv 0.11.32). Upgrade them together: `pyproject.toml`, `.pre-commit-config.yaml` and `ci.yml`. ty is pinned by the ty hook's `rev` (v1.0.0).
+Ruff, the uv hook and the uv in CI are pinned to set versions (ruff 0.17.6, uv 0.11.32). Upgrade them together: `pyproject.toml`, `../.pre-commit-config.yaml` and `../.github/workflows/ci.yml`. ty is pinned by the ty hook's `rev` (v1.0.0).

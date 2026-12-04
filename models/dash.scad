@@ -54,7 +54,7 @@ module roundedcube(size = [1, 1, 1], center = false, radius = 0.5, apply_to = "a
 						) {
 							sphere(r = radius);
 						} else {
-							rotate = 
+							rotate =
 								(apply_to == "xmin" || apply_to == "xmax" || apply_to == "x") ? [0, 90, 0] : (
 								(apply_to == "ymin" || apply_to == "ymax" || apply_to == "y") ? [90, 90, 0] :
 								[0, 0, 0]
@@ -81,17 +81,17 @@ module boxy() {
               }
             }
         }
-        
+
         // Hole for usb
         translate([80, 20, 0]) {
             cylinder(r=10, h=20);
         }
-        
+
         // Cut for the main body of the display
         translate([vertical_edge, horizontal_edge, depth-clearance]) {
             difference() {
                 cube([width - vertical_edge*2, height-horizontal_edge*2, clearance+0.01]);
-                
+
                 translate([-vertical_edge, -horizontal_edge, 13.7]) {
                     translate([riser_offset, riser_offset, 0]) {
                         cylinder(r = screw_clearance, h = riser_bite);
@@ -106,19 +106,19 @@ module boxy() {
                         cylinder(r = screw_clearance, h = riser_bite);
                     }
                 }
-                
+
             }
         }
-        
+
         // Cut out for sd card slot
         translate([sd_slot_start, -0.01, depth-sd_slot_height]) {
             cube([sd_slot_end - sd_slot_start, 10, sd_slot_height+0.01]);
         }
-        
+
         translate([vertical_edge, horizontal_edge+8, 3]) {
             cube([width - vertical_edge*2, height-horizontal_edge*2-10, clearance+0.01 + 10]);
         }
-        
+
         translate([riser_offset, riser_offset, 0]) {
             // Cut for the screw holes (all the way through)
             cylinder(r = 1, h=depth+0.01);
