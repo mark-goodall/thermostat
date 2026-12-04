@@ -55,7 +55,9 @@ const WATCHDOG_TIMEOUT: esp_hal::time::Duration = esp_hal::time::Duration::from_
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     stack::paint();
-    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    // 80 MHz, the lowest WiFi allows: the firmware is idle (CPU halted) almost all the time, and
+    // the radio's scanning does not depend on the CPU clock.
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::_80MHz));
     // Raising the CPU clock also changes the APB clock the ROM programmed the
     // console UART's baud divider for; reconfigure UART0 before logging.
     let console_rx = esp_hal::uart::UartRx::new(peripherals.UART0, Default::default())
