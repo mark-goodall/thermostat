@@ -119,8 +119,9 @@ async fn station(
     if let Err(e) = controller.set_config(&config) {
         log::error!("wifi config: {e:?}");
     }
-    // No Bluetooth shares the radio here, so stay awake for quick replies.
-    if let Err(e) = controller.set_power_saving(PowerSaveMode::None) {
+    // Modem sleep: the radio wakes for each DTIM beacon rather than listening all the time.
+    // Incoming packets (web pages, mDNS, uploads) can wait up to a DTIM period for it.
+    if let Err(e) = controller.set_power_saving(PowerSaveMode::Minimum) {
         log::warn!("wifi power save: {e:?}");
     }
     let mut last_connected = Instant::now();
