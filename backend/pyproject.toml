@@ -1,0 +1,42 @@
+[project]
+name = "thermostat-backend"
+version = "0.1.0"
+description = "FastAPI backend that records thermostat zone readings to SQLite"
+readme = "README.md"
+authors = [
+    { name = "Mark Goodall", email = "mark.goodall@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.165.0",
+    "matplotlib>=3.11.2",
+    "nicegui>=4.1.0",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[project.scripts]
+thermostat-backend = "thermostat_backend:main"
+thermostat-add-user = "thermostat_backend.auth:add_user_main"
+thermostat-migrate = "thermostat_backend.migrate:main"
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.17.0",
+    "pre-commit>=4.7.0",
+    "pytest>=9.2.0",
+    "ruff==0.17.6",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, import sorting, pyupgrade, bugbear
+select = ["E", "W", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
