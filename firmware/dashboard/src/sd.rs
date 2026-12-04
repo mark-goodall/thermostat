@@ -1,4 +1,4 @@
-//! The SD card: logs each thermostat reading, and gives back the last two hours after a restart.
+//! The SD card: logs each thermostat reading, and gives back the last day after a restart.
 //!
 //! The card is on SPI: CS 10, MOSI 11, SCK 12, MISO 13 (found by probing: CMD0 answered "idle" on
 //! these pins). It runs at 400 kHz to start up, then 20 MHz. A card the FAT driver can't read (no

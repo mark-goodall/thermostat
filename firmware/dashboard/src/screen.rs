@@ -78,6 +78,8 @@ pub struct Screen {
     last_touch: Option<Instant>,
     /// Ignore touch until the finger lifts: the press that woke the screen.
     swallowing: bool,
+    /// Repaint the whole frame next time, not just what Slint marks dirty.
+    redraw_all: bool,
     frame: Vec<BigEndianRgb565>,
     pub window: Rc<MinimalSoftwareWindow>,
 }
@@ -187,6 +189,7 @@ impl Screen {
             duty: 0,
             last_touch: None,
             swallowing: false,
+            redraw_all: false,
             frame: vec![BigEndianRgb565::default(); PANEL_WIDTH * PANEL_HEIGHT],
             window,
         }
@@ -285,12 +288,26 @@ impl Screen {
         drew
     }
 
+    /// Repaint the whole frame on the next update, rather than only what Slint marks as changed.
+    pub fn redraw_all(&mut self) {
+        self.redraw_all = true;
+        self.window.request_redraw();
+    }
+
     /// Redraw if Slint has changes, and send the frame. Returns whether it drew.
     fn render(&mut self) -> bool {
         let frame = &mut self.frame;
+        let all = core::mem::take(&mut self.redraw_all);
         let drew = self.window.draw_if_needed(|renderer| {
             renderer.set_rendering_rotation(RenderingRotation::Rotate90);
+            if all {
+                // A new buffer: everything is painted. Back to partial repaints afterwards.
+                renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+            }
             renderer.render(frame, PANEL_WIDTH);
+            if all {
+                renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+            }
         });
         if drew {
             let bytes = BigEndianRgb565::as_bytes(&self.frame);

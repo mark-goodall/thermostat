@@ -1,6 +1,8 @@
-//! A zone's two-hour plot, as SVG path commands for Slint `Path` elements whose viewbox is the
-//! plot area in pixels: like thermostat-backend's history plots, a temperature line, the setpoint
-//! as a dashed step line, and shading while heating, on a fixed 10-35 °C scale.
+//! A zone's plot over the last two hours or the last day, as SVG path commands for Slint `Path`
+//! elements whose viewbox is the plot area in pixels: like thermostat-backend's history plots, a
+//! temperature line, the setpoint as a dashed step line, and shading while heating, on a fixed
+//! 10-35 °C scale. A day is 1440 readings across ~430 pixels, so the temperature line keeps at
+//! most one point per pixel column and the setpoint only its corners.
 
 extern crate alloc;
 
@@ -17,8 +19,22 @@ pub const GAP_S: u32 = 5 * 60;
 /// The setpoint's dashes, in pixels.
 const DASH_ON: f32 = 6.0;
 const DASH_OFF: f32 = 4.0;
-/// Time-axis labels every half hour.
-const TICK_S: u32 = 30 * 60;
+/// How far back a plot goes, and how often its time axis is labelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub seconds: u32,
+    pub tick_s: u32,
+}
+
+pub const TWO_HOURS: Span = Span {
+    seconds: 2 * 3600,
+    tick_s: 30 * 60,
+};
+/// As much as the history keeps.
+pub const DAY: Span = Span {
+    seconds: WINDOW_S,
+    tick_s: 3 * 3600,
+};
 
 /// The plot area in pixels; set as the `Path` elements' size and viewbox.
 #[derive(Debug, Clone, Copy)]
@@ -44,18 +60,20 @@ pub struct Tick {
 struct Scale {
     area: Area,
     start: u32,
+    span: u32,
 }
 
 impl Scale {
-    fn new(area: Area, end: u32) -> Self {
+    fn new(area: Area, end: u32, span: Span) -> Self {
         Scale {
             area,
-            start: end.saturating_sub(WINDOW_S),
+            start: end.saturating_sub(span.seconds),
+            span: span.seconds,
         }
     }
 
     fn x(&self, utc: u32) -> f32 {
-        (utc.saturating_sub(self.start) as f32 / WINDOW_S as f32 * self.area.width)
+        (utc.saturating_sub(self.start) as f32 / self.span as f32 * self.area.width)
             .min(self.area.width)
     }
 
@@ -100,43 +118,77 @@ fn dashed(out: &mut String, line: &[(f32, f32)]) {
     }
 }
 
-/// Zone `zone`'s plot from the history, over the window ending at the latest sample.
-pub fn zone_plot(history: &History, zone: usize, area: Area) -> ZonePlot {
+/// Drop the points of a line that sit between two others on the same level (a step line's flats).
+fn corners(line: &mut Vec<(f32, f32)>) {
+    let mut kept: Vec<(f32, f32)> = Vec::with_capacity(line.len());
+    for (i, &p) in line.iter().enumerate() {
+        let flat =
+            kept.last().is_some_and(|k| k.1 == p.1) && line.get(i + 1).is_some_and(|n| n.1 == p.1);
+        if !flat && kept.last() != Some(&p) {
+            kept.push(p);
+        }
+    }
+    *line = kept;
+}
+
+/// Zone `zone`'s plot from the history, over the `span` ending at the latest sample.
+pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> ZonePlot {
     let mut plot = ZonePlot::default();
     let Some(latest) = history.latest() else {
         return plot;
     };
-    let scale = Scale::new(area, latest.time.utc);
+    let scale = Scale::new(area, latest.time.utc, span);
     let reading = |s: &Sample| s.zones.get(zone).copied();
+    let samples = || history.samples().filter(|s| s.time.utc >= scale.start);
 
-    // Temperature: a line through the readings, broken where one is missing or late.
+    // Temperature: a line through the readings, broken where one is missing or late, with at most
+    // one point per pixel column (the last reading of a stretch is always drawn).
     let mut previous: Option<u32> = None;
-    for s in history.samples() {
+    let mut drawn_x = f32::NEG_INFINITY;
+    let mut pending: Option<(f32, f32)> = None; // a point skipped as too close, kept for the end
+    for s in samples() {
         match reading(s).and_then(|z| z.temperature) {
             Some(t) => {
+                let at = (scale.x(s.time.utc), scale.y(t));
                 let joined = previous.is_some_and(|p| s.time.utc - p <= GAP_S);
-                let command = if joined { 'L' } else { 'M' };
-                point(
-                    &mut plot.temperature,
-                    command,
-                    (scale.x(s.time.utc), scale.y(t)),
-                );
+                if !joined {
+                    if let Some(p) = pending.take() {
+                        point(&mut plot.temperature, 'L', p);
+                    }
+                    point(&mut plot.temperature, 'M', at);
+                    drawn_x = at.0;
+                } else if at.0 - drawn_x >= 1.0 {
+                    point(&mut plot.temperature, 'L', at);
+                    drawn_x = at.0;
+                    pending = None;
+                } else {
+                    pending = Some(at);
+                }
                 previous = Some(s.time.utc);
             }
-            None => previous = None,
+            None => {
+                if let Some(p) = pending.take() {
+                    point(&mut plot.temperature, 'L', p);
+                }
+                previous = None;
+            }
         }
+    }
+    if let Some(p) = pending {
+        point(&mut plot.temperature, 'L', p);
     }
 
     // Setpoint: held until the next reading (or for at most GAP_S), dashed.
     let mut line: Vec<(f32, f32)> = Vec::new();
     let mut held: Option<(u32, i32)> = None;
     let finish = |line: &mut Vec<(f32, f32)>, out: &mut String| {
+        corners(line);
         if line.len() > 1 {
             dashed(out, line);
         }
         line.clear();
     };
-    for s in history.samples() {
+    for s in samples() {
         let set = reading(s).and_then(|z| z.setpoint);
         if let Some((from, value)) = held {
             if s.time.utc - from <= GAP_S {
@@ -173,7 +225,7 @@ pub fn zone_plot(history: &History, zone: usize, area: Area) -> ZonePlot {
             out.push_str("Z ");
         }
     };
-    for s in history.samples() {
+    for s in samples() {
         let t = s.time.utc;
         if let (Some(start), Some(p)) = (run, previous)
             && t - p > GAP_S
@@ -202,11 +254,12 @@ pub fn zone_plot(history: &History, zone: usize, area: Area) -> ZonePlot {
     plot
 }
 
-/// Labels for each half hour (local time) in the window ending at `end`.
-pub fn ticks(end: Stamp, area: Area) -> Vec<Tick> {
-    let scale = Scale::new(area, end.utc);
+/// Time-axis labels (local time, every `span.tick_s`) for the `span` ending at `end`.
+pub fn ticks(end: Stamp, area: Area, span: Span) -> Vec<Tick> {
+    let scale = Scale::new(area, end.utc, span);
     let offset = end.offset_min as i64 * 60;
-    let first_local = (scale.start as i64 + offset).div_euclid(TICK_S as i64) * TICK_S as i64;
+    let tick = span.tick_s as i64;
+    let first_local = (scale.start as i64 + offset).div_euclid(tick) * tick;
     let mut ticks = Vec::new();
     let mut local = first_local;
     while local - offset <= end.utc as i64 {
@@ -224,7 +277,7 @@ pub fn ticks(end: Stamp, area: Area) -> Vec<Tick> {
                 text,
             });
         }
-        local += TICK_S as i64;
+        local += tick;
     }
     ticks
 }
@@ -257,7 +310,40 @@ mod tests {
 
     #[test]
     fn empty_history_draws_nothing() {
-        assert_eq!(zone_plot(&History::new(), 0, AREA), ZonePlot::default());
+        assert_eq!(
+            zone_plot(&History::new(), 0, AREA, TWO_HOURS),
+            ZonePlot::default()
+        );
+    }
+
+    #[test]
+    fn a_day_is_thinned_to_the_pixels() {
+        let mut h = History::new();
+        for minute in 0..=1440 {
+            let wobble = (minute % 7) as i32 * 10;
+            push(
+                &mut h,
+                minute,
+                Some(2000 + wobble),
+                Some(2000),
+                minute % 120 < 30,
+            );
+        }
+        // 1441 readings over 240 px: one point per pixel column, plus the last reading.
+        let p = zone_plot(&h, 0, AREA, DAY);
+        let points = p.temperature.matches(['M', 'L']).count();
+        assert!((240..=242).contains(&points), "{points}");
+        assert!(p.temperature.starts_with("M0.0 "));
+        assert!(p.temperature.contains("L240.0 "));
+        // A constant setpoint is one dashed flat line: 240 px of 6-on/4-off dashes.
+        assert_eq!(p.setpoint.matches('M').count(), 24);
+        // Heating for the first half hour of every two: 12 runs.
+        assert_eq!(p.heating.matches('Z').count(), 12);
+
+        // The two-hour plot of the same history starts two hours back.
+        let p = zone_plot(&h, 0, AREA, TWO_HOURS);
+        assert!(p.temperature.starts_with("M0.0 "));
+        assert_eq!(p.temperature.matches(['M', 'L']).count(), 121);
     }
 
     #[test]
@@ -270,7 +356,7 @@ mod tests {
         push(&mut h, 3, None, None, true); // no reading, but heating
         push(&mut h, 4, Some(2250), Some(2000), false);
         push(&mut h, 120, Some(2250), Some(2000), true);
-        let p = zone_plot(&h, 0, AREA);
+        let p = zone_plot(&h, 0, AREA, TWO_HOURS);
         // Clamped to 10-35 °C; broken at the missing reading and across the 116-minute gap.
         assert_eq!(
             p.temperature,
@@ -282,10 +368,10 @@ mod tests {
             "M0.0 0.0 L4.0 0.0 L4.0 250.0 L0.0 250.0 Z M6.0 0.0 L8.0 0.0 L8.0 250.0 L6.0 250.0 Z"
         );
         // 20 °C (y 150) from 0 to 2 min, down to 10 °C (y 250), held to minute 3: dashes of 6 px
-        // and gaps of 4 px along that step line.
+        // and gaps of 4 px along that step line (drawn through its corners only).
         assert!(
             p.setpoint
-                .starts_with("M0.0 150.0 L2.0 150.0 L4.0 150.0 L4.0 152.0 M4.0 156.0 L4.0 162.0 M"),
+                .starts_with("M0.0 150.0 L4.0 150.0 L4.0 152.0 M4.0 156.0 L4.0 162.0 M"),
             "{}",
             p.setpoint
         );
@@ -304,13 +390,28 @@ mod tests {
     #[test]
     fn half_hour_ticks() {
         let end = Stamp::parse("2026-12-02T19:06:40+00:00").unwrap();
-        let t = ticks(end, AREA);
+        let t = ticks(end, AREA, TWO_HOURS);
         let texts: Vec<&str> = t.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, ["17:30", "18:00", "18:30", "19:00"]);
         // 17:30 is 23m20s after the window starts at 17:06:40: 2 px a minute.
         assert!((t[0].x - 46.67).abs() < 0.01);
         let bst = Stamp::parse("2026-07-01T00:10:00+01:00").unwrap();
-        let texts: Vec<_> = ticks(bst, AREA).into_iter().map(|t| t.text).collect();
+        let texts: Vec<_> = ticks(bst, AREA, TWO_HOURS)
+            .into_iter()
+            .map(|t| t.text)
+            .collect();
         assert_eq!(texts, ["22:30", "23:00", "23:30", "00:00"]);
+    }
+
+    #[test]
+    fn three_hour_ticks_over_a_day() {
+        let end = Stamp::parse("2026-12-02T19:06:40+00:00").unwrap();
+        let texts: Vec<_> = ticks(end, AREA, DAY).into_iter().map(|t| t.text).collect();
+        assert_eq!(
+            texts,
+            [
+                "21:00", "00:00", "03:00", "06:00", "09:00", "12:00", "15:00", "18:00"
+            ]
+        );
     }
 }

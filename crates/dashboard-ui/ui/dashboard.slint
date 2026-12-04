@@ -192,17 +192,29 @@ export struct Tick {
 }
 
 // One zone's plot, full screen, like thermostat-backend's: temperature, dashed setpoint, heating
-// shaded, on a fixed 10-35 °C scale. Tap anywhere to go back.
+// shaded, on a fixed 10-35 °C scale, over the last 2 or 24 hours (the buttons at the bottom).
+// Tap anywhere else to go back.
 component PlotScreen inherits Rectangle {
     in property <ZonePlot> plot;
     in property <[Tick]> ticks;
     in property <length> plot-width;
     in property <length> plot-height;
+    // Showing the last 24 hours rather than 2.
+    in property <bool> day;
     callback close();
+    callback show-day(bool);
 
     property <length> left: 40px;
     property <length> top: 34px;
     property <length> label-height: 16px;
+    property <length> bar-top: root.top + root.plot-height + root.label-height + 8px;
+
+    // Underneath everything, so the buttons get their own taps.
+    TouchArea {
+        clicked => {
+            root.close();
+        }
+    }
 
     Text {
         x: 8px;
@@ -246,7 +258,7 @@ component PlotScreen inherits Rectangle {
         }
     }
 
-    // Half-hour gridlines and labels.
+    // Time gridlines and labels (every half hour, or every 3 hours over a day).
     for tick in root.ticks: Rectangle {
         Rectangle {
             x: root.left + tick.x;
@@ -312,21 +324,42 @@ component PlotScreen inherits Rectangle {
         text: "No readings yet";
     }
 
-    Text {
-        x: 0px;
-        y: root.height - 16px;
-        width: root.width - 8px;
-        height: 15px;
-        horizontal-alignment: right;
-        font-size: 12px;
-        color: #808080;
-        text: "Last 2 hours. Tap to go back";
+    Button {
+        x: 8px;
+        y: root.bar-top;
+        width: 72px;
+        height: 32px;
+        text: "2 h";
+        // `primary` follows the binding; a checkable button toggles `checked` itself on a tap,
+        // which breaks the binding (both buttons stayed highlighted).
+        primary: !root.day;
+        clicked => {
+            root.show-day(false);
+        }
     }
 
-    TouchArea {
+    Button {
+        x: 88px;
+        y: root.bar-top;
+        width: 72px;
+        height: 32px;
+        text: "24 h";
+        primary: root.day;
         clicked => {
-            root.close();
+            root.show-day(true);
         }
+    }
+
+    Text {
+        x: 170px;
+        y: root.bar-top;
+        width: root.width - self.x - 8px;
+        height: 32px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        font-size: 13px;
+        color: #808080;
+        text: (root.day ? "Last 24 hours" : "Last 2 hours") + ". Tap the plot to go back";
     }
 }
 
@@ -342,13 +375,22 @@ export component AppWindow inherits Window {
     // One per zone, in the same order as thermostats.
     in property <[ZonePlot]> plots: [];
     in property <[Tick]> ticks: [];
+    // The same over the last 24 hours.
+    in property <[ZonePlot]> day-plots: [];
+    in property <[Tick]> day-ticks: [];
     // The plot area's size, which the plot's path commands were drawn for.
     in property <length> plot-width: 428px;
-    in property <length> plot-height: 244px;
+    in property <length> plot-height: 226px;
     // The zone whose plot is open (its position in thermostats), or -1 for the dials.
     in-out property <int> plot-zone: -1;
+    // The open plot shows the last 24 hours rather than 2.
+    in-out property <bool> plot-day: false;
     // Dark colours (the dashboard's "Dark mode" setting).
     in property <bool> dark: false;
+    // The palette actually in use. It follows `dark` through the `changed` callback below, which
+    // Slint runs later, so the firmware watches this to repaint the whole frame when it switches:
+    // the window background's change alone leaves the old colour at the uncovered edges.
+    out property <bool> dark-shown: Palette.color-scheme == ColorScheme.dark;
 
     init => {
         Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
@@ -363,12 +405,16 @@ export component AppWindow inherits Window {
     if root.plot-zone >= 0 && root.plot-zone < root.plots.length: PlotScreen {
         width: 100%;
         height: 100%;
-        plot: root.plots[root.plot-zone];
-        ticks: root.ticks;
+        plot: root.plot-day ? root.day-plots[root.plot-zone] : root.plots[root.plot-zone];
+        ticks: root.plot-day ? root.day-ticks : root.ticks;
+        day: root.plot-day;
         plot-width: root.plot-width;
         plot-height: root.plot-height;
         close => {
             root.plot-zone = -1;
+        }
+        show-day(day) => {
+            root.plot-day = day;
         }
     }
 
@@ -397,6 +443,8 @@ export component AppWindow inherits Window {
                     root.boost(thermostat.index, on);
                 }
                 open => {
+                    // Each zone opens on its last 2 hours.
+                    root.plot-day = false;
                     root.plot-zone = i;
                 }
             }

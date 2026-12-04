@@ -61,11 +61,11 @@ impl TargetPixel for BigEndianRgb565 {
 /// The plot area of a zone's plot screen, in pixels.
 pub const PLOT_AREA: plot::Area = plot::Area {
     width: 428.0,
-    height: 244.0,
+    height: 226.0,
 };
 
 /// Fill the screen from the last status read (kept on screen after a failed fetch), the latest
-/// fetch's failure, if it failed, and the last two hours of readings for the zones' plots.
+/// fetch's failure, if it failed, and the last day of readings for the zones' plots.
 pub fn show(
     ui: &AppWindow,
     host: &str,
@@ -102,13 +102,29 @@ pub fn show(
 }
 
 fn show_plots(ui: &AppWindow, last: Option<&Status>, history: &History) {
+    let (plots, ticks) = plots_for(last, history, plot::TWO_HOURS);
+    ui.set_plots(plots);
+    ui.set_ticks(ticks);
+    let (plots, ticks) = plots_for(last, history, plot::DAY);
+    ui.set_day_plots(plots);
+    ui.set_day_ticks(ticks);
+    ui.set_plot_width(PLOT_AREA.width);
+    ui.set_plot_height(PLOT_AREA.height);
+}
+
+/// Every zone's plot over `span`, and the time axis's labels.
+fn plots_for(
+    last: Option<&Status>,
+    history: &History,
+    span: plot::Span,
+) -> (ModelRc<ZonePlot>, ModelRc<Tick>) {
     let plots: Vec<ZonePlot> = last
         .map(|status| {
             status
                 .zones
                 .iter()
                 .map(|z| {
-                    let p = plot::zone_plot(history, z.index as usize, PLOT_AREA);
+                    let p = plot::zone_plot(history, z.index as usize, PLOT_AREA, span);
                     let summary = alloc::format!(
                         "{}, set {}, {}",
                         view::temperature_text(z.temperature),
@@ -130,7 +146,7 @@ fn show_plots(ui: &AppWindow, last: Option<&Status>, history: &History) {
     let ticks: Vec<Tick> = history
         .latest()
         .map(|s| {
-            plot::ticks(s.time, PLOT_AREA)
+            plot::ticks(s.time, PLOT_AREA, span)
                 .into_iter()
                 .map(|t| Tick {
                     x: t.x,
@@ -139,10 +155,10 @@ fn show_plots(ui: &AppWindow, last: Option<&Status>, history: &History) {
                 .collect()
         })
         .unwrap_or_default();
-    ui.set_plots(ModelRc::from(Rc::new(VecModel::from(plots))));
-    ui.set_ticks(ModelRc::from(Rc::new(VecModel::from(ticks))));
-    ui.set_plot_width(PLOT_AREA.width);
-    ui.set_plot_height(PLOT_AREA.height);
+    (
+        ModelRc::from(Rc::new(VecModel::from(plots))),
+        ModelRc::from(Rc::new(VecModel::from(ticks))),
+    )
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! The readings the dashboard logs to its SD card, and the last two hours of them kept for the plot.
+//! The readings the dashboard logs to its SD card, and the last day of them kept for the plots.
 //!
 //! Each reading is a protobuf `Sample` (schema in `history.proto`), written length-delimited (a
 //! varint length, then the message, as protobuf's `writeDelimitedTo`) to one file per local day:
@@ -18,8 +18,8 @@ use micropb::{
 
 use crate::status::{MAX_ZONES, Status};
 
-/// How much the plot shows, and so how much is kept in RAM.
-pub const WINDOW_S: u32 = 2 * 3600;
+/// How much is kept in RAM: the longest plot (24 h; about 1440 readings, 150 KiB in PSRAM).
+pub const WINDOW_S: u32 = 24 * 3600;
 /// The log directory on the card.
 pub const DIR: &str = "LOG";
 /// Longest encoded sample, length prefix included (each zone is at most 16 bytes).
@@ -546,25 +546,33 @@ mod tests {
     #[test]
     fn files_for_the_window() {
         let at = |t: &str| window_files(Stamp::parse(t).unwrap());
-        assert_eq!(at("2026-12-02T19:06:40+00:00"), ["20261202.PB"]);
+        // A day back always reaches into the previous day's file.
         assert_eq!(
-            at("2026-12-03T01:00:00+00:00"),
+            at("2026-12-02T19:06:40+00:00"),
+            ["20261201.PB", "20261202.PB"]
+        );
+        assert_eq!(
+            at("2026-12-03T00:00:00+00:00"),
             ["20261202.PB", "20261203.PB"]
         );
-        // Local days: 00:30 BST is still the previous UTC day.
-        assert_eq!(at("2026-07-01T03:00:00+01:00"), ["20260701.PB"]);
+        // Local days: 00:30 BST on 1 July is 23:30 UTC on 30 June, but the files are by local date.
+        assert_eq!(
+            at("2026-07-01T00:30:00+01:00"),
+            ["20260630.PB", "20260701.PB"]
+        );
     }
 
     #[test]
-    fn history_keeps_two_hours() {
+    fn history_keeps_a_day() {
         let mut h = History::new();
-        for minute in 0..=180 {
+        let end = 25 * 60; // minutes
+        for minute in 0..=end {
             assert!(h.push(sample(1_000_000 + minute * 60, &[])));
         }
-        assert_eq!(h.len(), 121); // 0..=120 minutes back
+        assert_eq!(h.len(), 24 * 60 + 1); // 0..=1440 minutes back
         assert_eq!(h.samples().next().unwrap().time.utc, 1_000_000 + 60 * 60);
-        assert!(!h.push(sample(1_000_000 + 180 * 60, &[])));
+        assert!(!h.push(sample(1_000_000 + end * 60, &[])));
         assert!(!h.push(sample(1_000_000, &[])));
-        assert_eq!(h.latest().unwrap().time.utc, 1_000_000 + 180 * 60);
+        assert_eq!(h.latest().unwrap().time.utc, 1_000_000 + end * 60);
     }
 }

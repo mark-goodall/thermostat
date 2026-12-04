@@ -1,7 +1,7 @@
 //! Dashboard firmware for the JC3248W535 (ESP32-S3, 16 MB flash, 8 MB PSRAM).
 //!
 //! Shows a thermostat's zones (from its `/api/status`, read every minute) on the touch screen, and
-//! boosts a zone from its Boost button. Tapping a zone's dial shows its last two hours, which are
+//! boosts a zone from its Boost button. Tapping a zone's dial shows its last two hours (or day),
 //! logged to the SD card and read back after a restart. Settings (WiFi, which thermostat, passwords) are on the web
 //! UI; updates go over HTTP like the thermostat's.
 //!
@@ -188,6 +188,7 @@ async fn main(spawner: Spawner) -> ! {
 
     // The screen, and the supervisor jobs the thermostat runs in its own loop.
     let mut shown_generation = None;
+    let mut shown_dark: Option<bool> = None;
     let mut up_since: Option<Instant> = None;
     let mut confirmed = boot == BootState::Booted;
     loop {
@@ -212,6 +213,15 @@ async fn main(spawner: Spawner) -> ! {
             dev.with(|d| (d.settings.screen, d.settings.brightness, d.settings.dark));
         if ui.get_dark() != dark {
             ui.set_dark(dark);
+        }
+        // Once the palette has actually switched (Slint applies it a little later), repaint
+        // everything: a partial repaint left the old background at the frame's edges.
+        let dark_shown = ui.get_dark_shown();
+        if shown_dark != Some(dark_shown) {
+            if shown_dark.is_some() {
+                screen.redraw_all();
+            }
+            shown_dark = Some(dark_shown);
         }
         let lit = dashboard_core::screen::lit(
             mode,

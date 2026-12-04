@@ -100,8 +100,8 @@ async fn boost(stack: Stack<'static>, dev: Handle, zone: u8, on: bool) -> Result
 /// unreachable: the first browse answers a second or two after the network comes up.
 const FIND_FOR: Duration = Duration::from_secs(30);
 
-/// Keep a reading: on the card, and in the two hours the plots show. The first reading with a
-/// time also brings back the last two hours from the card.
+/// Keep a reading: on the card, and in the day the plots show. The first reading with a time also
+/// brings back the last day from the card.
 fn record(dev: Handle, log: &mut Option<Log>, loaded: &mut bool, status: &Status) {
     let Some(sample) = Sample::from_status(status) else {
         return; // the thermostat has no time yet
@@ -113,7 +113,7 @@ fn record(dev: Handle, log: &mut Option<Log>, loaded: &mut bool, status: &Status
             let started = Instant::now();
             let history = log.load(sample.time);
             log::info!(
-                "sd: {} readings from the last two hours in {} ms",
+                "sd: {} readings from the last day in {} ms",
                 history.len(),
                 started.elapsed().as_millis()
             );
