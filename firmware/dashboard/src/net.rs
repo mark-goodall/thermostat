@@ -122,9 +122,10 @@ async fn station(
     if let Err(e) = controller.set_config(&config) {
         log::error!("wifi config: {e:?}");
     }
-    // Modem sleep: the radio wakes for each DTIM beacon rather than listening all the time.
-    // Incoming packets (web pages, mDNS, uploads) can wait up to a DTIM period for it.
-    if let Err(e) = controller.set_power_saving(PowerSaveMode::Minimum) {
+    // No modem sleep: with it (PowerSaveMode::Minimum, 0.03 A less) the dashboard missed ARP
+    // requests and went unreachable for up to a minute at a time at -59 dBm, and the thermostat's
+    // publishes failed to connect. The radio now listens all the time.
+    if let Err(e) = controller.set_power_saving(PowerSaveMode::None) {
         log::warn!("wifi power save: {e:?}");
     }
     let mut last_connected = Instant::now();
