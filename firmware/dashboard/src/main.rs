@@ -208,6 +208,10 @@ async fn main(spawner: Spawner) -> ! {
                 dashboard_ui::show(&ui, host, d.shown.as_ref(), d.failure, &d.history);
             });
         }
+        let bars = dashboard_core::view::wifi_bars(dev.with(|d| d.rssi));
+        if ui.get_wifi_bars() != bars {
+            ui.set_wifi_bars(bars);
+        }
         dashboard_ui::slint::platform::update_timers_and_animations();
         // Read the touch controller when TP_INT has fired, and while a finger is down (its release
         // only shows as empty reads); otherwise leave the I2C bus alone.

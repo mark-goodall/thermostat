@@ -56,6 +56,8 @@ pub struct Discovered {
 pub struct DeviceStatus {
     pub uptime_s: u64,
     pub network: String<48>,
+    /// The WiFi signal in dBm; `None` while not connected.
+    pub rssi: Option<i32>,
     /// What the screen shows: the last reading published, or status read after a Boost (kept after
     /// a failure).
     pub shown: Option<Status>,
@@ -773,11 +775,12 @@ fn status_page(
 ) -> core::fmt::Result {
     write!(
         w,
-        "<table><tr><td>Firmware</td><td>{}</td></tr><tr><td>Network</td><td>{}</td></tr>\
+        "<table><tr><td>Firmware</td><td>{}</td></tr><tr><td>Network</td><td>{}{}</td></tr>\
 <tr><td>Up</td><td>{} min</td></tr><tr><td>Screen</td><td>{}</td></tr>\
 <tr><td>SD card</td><td>{}</td></tr><tr><td>Thermostat</td><td>{}</td></tr></table>",
         Escape(version),
         Escape(&st.network),
+        Rssi(st.rssi),
         st.uptime_s / 60,
         ScreenState(st.backlight),
         Escape(&st.sd),
@@ -809,6 +812,18 @@ fn status_page(
     Ok(())
 }
 
+/// `, signal -62 dBm`, or nothing while not connected.
+struct Rssi(Option<i32>);
+
+impl core::fmt::Display for Rssi {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(r) => write!(f, ", signal {r} dBm"),
+            None => Ok(()),
+        }
+    }
+}
+
 struct ScreenState(u8);
 
 impl core::fmt::Display for ScreenState {
@@ -828,11 +843,19 @@ fn status_json(
 ) -> core::fmt::Result {
     write!(
         w,
-        "{{\"version\":\"{}\",\"uptime_s\":{},\"provisioned\":{},\"network\":\"{}\",\"thermostat\":\"{}\",\"updated\":",
+        "{{\"version\":\"{}\",\"uptime_s\":{},\"provisioned\":{},\"network\":\"{}\",\"rssi\":",
         Escape(version),
         st.uptime_s,
         s.is_provisioned(),
         Escape(&st.network),
+    )?;
+    match st.rssi {
+        Some(r) => write!(w, "{r}")?,
+        None => w.write_str("null")?,
+    }
+    write!(
+        w,
+        ",\"thermostat\":\"{}\",\"updated\":",
         Escape(&s.thermostat)
     )?;
     match st.shown.as_ref().and_then(|x| x.local_hh_mm()) {
@@ -1333,18 +1356,20 @@ mod tests {
         p.status.backlight = 40;
         p.status.published = 7;
         p.status.publisher = String::try_from("thermostat").unwrap();
+        p.status.rssi = Some(-71);
         let out = run(&mut p, "GET /api/status HTTP/1.1\r\n\r\n");
         let body = out.split("\r\n\r\n").nth(1).unwrap();
         assert_eq!(
             body,
             "{\"version\":\"0.1.0@dashboard\",\"uptime_s\":0,\"provisioned\":true,\"network\":\"wifi 192.168.88.60\",\
-\"thermostat\":\"thermostat\",\"updated\":\"19:06\",\"error\":\"unreachable\",\"zones\":2,\"published\":7,\
+\"rssi\":-71,\"thermostat\":\"thermostat\",\"updated\":\"19:06\",\"error\":\"unreachable\",\"zones\":2,\"published\":7,\
 \"publisher\":\"thermostat\",\"heap_free\":0,\
 \"sd\":\"SDHC 31.9 GB, 3 readings logged\",\"plot_readings\":0,\"backlight\":40,\"touch\":{\"interrupts\":0,\"reads\":0,\"events\":0,\"errors\":0,\"last\":null}}"
         );
         let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
         assert!(page.contains("<td>SD card</td><td>SDHC 31.9 GB, 3 readings logged</td>"));
         assert!(page.contains("<td>Screen</td><td>on, 40 %</td>"));
+        assert!(page.contains("<td>wifi 192.168.88.60, signal -71 dBm</td>"));
         assert!(page.contains("No reply from thermostat, last update 19:06"));
         assert!(page.contains("<b>Upstairs</b></td><td>17.5°C</td><td>set 17.8°C</td><td>Idle"));
         assert!(page.contains("<p>7 readings published since the start.</p>"));

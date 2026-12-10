@@ -45,6 +45,18 @@ pub enum Failure {
     NoReadings,
 }
 
+/// The WiFi icon's bars, 0 to 4, for a signal in dBm; -1 when not connected.
+pub fn wifi_bars(rssi: Option<i32>) -> i32 {
+    match rssi {
+        None => -1,
+        Some(r) if r >= -55 => 4,
+        Some(r) if r >= -67 => 3,
+        Some(r) if r >= -75 => 2,
+        Some(r) if r >= -85 => 1,
+        Some(_) => 0,
+    }
+}
+
 /// What to call the thermostat: the `thermostat` setting, else the hostname it publishes under.
 pub fn thermostat_name<'a>(setting: &'a str, publisher: &'a str) -> Option<&'a str> {
     [setting, publisher].into_iter().find(|n| !n.is_empty())
@@ -107,6 +119,20 @@ mod tests {
         assert_eq!(state_text(&zone(true, Some(3600))), "Boost 60 min");
         assert_eq!(state_text(&zone(true, Some(2641))), "Boost 45 min");
         assert_eq!(state_text(&zone(true, Some(1))), "Boost 1 min");
+    }
+
+    #[test]
+    fn wifi_signal() {
+        let bars = |r: &[i32]| {
+            r.iter()
+                .map(|&r| wifi_bars(Some(r)))
+                .collect::<std::vec::Vec<_>>()
+        };
+        assert_eq!(
+            bars(&[-40, -55, -56, -67, -68, -75, -76, -85, -86, -100]),
+            [4, 4, 3, 3, 2, 2, 1, 1, 0, 0]
+        );
+        assert_eq!(wifi_bars(None), -1);
     }
 
     #[test]

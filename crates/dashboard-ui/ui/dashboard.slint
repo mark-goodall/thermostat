@@ -363,6 +363,31 @@ component PlotScreen inherits Rectangle {
     }
 }
 
+// The WiFi signal: four rising bars, lit up to `bars` (0-4); all dim with a red cross when not
+// connected (-1).
+component WifiIcon inherits Rectangle {
+    in property <int> bars: -1;
+    width: 26px;
+    height: 20px;
+
+    for i in [0, 1, 2, 3]: Rectangle {
+        x: i * 6px + 2px;
+        y: root.height - self.height;
+        width: 4px;
+        height: 5px + i * 5px;
+        border-radius: 1px;
+        background: i < root.bars ? Palette.foreground : Theme.grid;
+    }
+
+    if root.bars < 0: Text {
+        x: 0px;
+        y: -3px;
+        font-size: 14px;
+        color: #E03C31;
+        text: "×";
+    }
+}
+
 // A zone's humidity over the last day, as SVG path commands in plot-area pixels.
 export struct HumidityLine {
     name: string,
@@ -520,6 +545,8 @@ export component AppWindow inherits Window {
     in property <[HumidityLine]> humidity: [];
     // The humidity plot is open.
     in-out property <bool> humidity-open: false;
+    // The WiFi signal's bars, 0-4, or -1 when not connected (dashboard-core's view::wifi_bars).
+    in property <int> wifi-bars: -1;
     // Dark colours (the dashboard's "Dark mode" setting).
     in property <bool> dark: false;
     // The palette actually in use. It follows `dark` through the `changed` callback below, which
@@ -614,6 +641,13 @@ export component AppWindow inherits Window {
                 horizontal-alignment: center;
                 font-size: 14px;
                 text: root.status-text;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                WifiIcon {
+                    bars: root.wifi-bars;
+                }
             }
         }
     }

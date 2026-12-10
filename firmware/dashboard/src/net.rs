@@ -3,6 +3,7 @@
 //! joined for 3 minutes. The access point reboots back into station mode after 10 minutes.
 
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4};
 use embassy_time::{Duration, Instant, Timer};
@@ -26,6 +27,8 @@ static mut FORCE_AP: u32 = 0;
 const FORCE_AP_MAGIC: u32 = 0x4150_4150;
 
 const STA_GIVE_UP: Duration = Duration::from_secs(180);
+/// How often the signal strength is read while connected.
+const RSSI_EVERY: Duration = Duration::from_secs(10);
 const AP_LIFETIME: Duration = Duration::from_secs(600);
 const AP_IP: [u8; 4] = [192, 168, 4, 1];
 
@@ -131,7 +134,20 @@ async fn station(
         match controller.connect_async().await {
             Ok(_) => {
                 log::info!("wifi connected");
-                let _ = controller.wait_for_disconnect_async().await;
+                // The signal for the screen and /api/status, read until the link drops.
+                loop {
+                    let rssi = controller.rssi().ok();
+                    dev.with(|d| d.set_rssi(rssi));
+                    let disconnected = select(
+                        controller.wait_for_disconnect_async(),
+                        Timer::after(RSSI_EVERY),
+                    )
+                    .await;
+                    if let Either::First(_) = disconnected {
+                        break;
+                    }
+                }
+                dev.with(|d| d.set_rssi(None));
                 log::warn!("wifi disconnected");
                 last_connected = Instant::now();
             }

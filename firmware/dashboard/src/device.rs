@@ -50,6 +50,8 @@ pub struct Device {
     pub boot: BootState,
     ota_activity: Option<Instant>,
     pub network: String<48>,
+    /// The WiFi signal in dBm, read every 10 s while connected.
+    pub rssi: Option<i32>,
     /// What the screen shows (the last reading published, or a status read after Boost), and
     /// why it may be out of date.
     pub shown: Option<Status>,
@@ -97,6 +99,7 @@ impl Device {
             boot,
             ota_activity: None,
             network: String::try_from("starting").unwrap(),
+            rssi: None,
             shown: None,
             failure: None,
             status_generation: 0,
@@ -123,6 +126,16 @@ impl Device {
             self.boot = BootState::Booted;
         }
         Ok(())
+    }
+
+    /// The access point's signal (dBm), `None` while not connected; the screen is woken only when
+    /// its bars change.
+    pub fn set_rssi(&mut self, rssi: Option<i32>) {
+        let before = dashboard_core::view::wifi_bars(self.rssi);
+        self.rssi = rssi;
+        if dashboard_core::view::wifi_bars(rssi) != before {
+            SCREEN_WAKE.signal(());
+        }
     }
 
     pub fn set_network(&mut self, s: &str) {
@@ -311,6 +324,7 @@ impl Platform for Handle {
         self.with(|d| DeviceStatus {
             uptime_s: Instant::now().as_secs(),
             network: d.network.clone(),
+            rssi: d.rssi,
             shown: d.shown.clone(),
             failure: d.failure,
             published: d.published,
