@@ -110,6 +110,38 @@ fn show_plots(ui: &AppWindow, last: Option<&Status>, history: &History) {
     ui.set_day_ticks(ticks);
     ui.set_plot_width(PLOT_AREA.width);
     ui.set_plot_height(PLOT_AREA.height);
+    ui.set_humidity(ModelRc::from(Rc::new(VecModel::from(humidity_lines(
+        last, history,
+    )))));
+}
+
+/// The day's humidity line of each zone that has humidity readings in it, and its latest.
+fn humidity_lines(last: Option<&Status>, history: &History) -> Vec<HumidityLine> {
+    let Some(status) = last else {
+        return Vec::new();
+    };
+    status
+        .zones
+        .iter()
+        .filter_map(|z| {
+            let line = plot::humidity_line(history, z.index as usize, PLOT_AREA, plot::DAY);
+            if line.is_empty() {
+                return None;
+            }
+            let latest = history
+                .samples()
+                .filter_map(|s| s.zones.get(z.index as usize)?.humidity)
+                .last()
+                .map_or(alloc::string::String::from("--"), |h| {
+                    alloc::format!("{:.0}%", h as f32 / 100.0)
+                });
+            Some(HumidityLine {
+                name: SharedString::from(z.name.as_str()),
+                latest: SharedString::from(latest),
+                line: SharedString::from(line),
+            })
+        })
+        .collect()
 }
 
 /// Every zone's plot over `span`, and the time axis's labels.

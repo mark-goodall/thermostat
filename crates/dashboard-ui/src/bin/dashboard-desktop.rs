@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! dashboard-desktop --thermostat HOST[:PORT] [--password PW] [--interval SECS] [--png FILE]
-//!     [--status-file F] [--history LOG.PB]... [--record LOG.PB] [--plot ZONE [--day]] [--dark]
+//!     [--status-file F] [--history LOG.PB]... [--record LOG.PB] [--plot ZONE [--day]] [--humidity]
+//!     [--dark]
 //! ```
 //!
 //! Fetches `/api/status` every `--interval` seconds (default 60), and right after a boost. Boost
@@ -14,7 +15,7 @@
 //! The zones' two-hour plots start from `--history` files (the SD card's `LOG/YYYYMMDD.PB`), and
 //! take each reading fetched. `--record FILE` appends each reading to FILE in the card's format.
 //! `--plot ZONE` opens that zone's plot (0 is the first), as tapping its dial does; `--day` shows
-//! its last 24 hours rather than 2. `--dark`
+//! its last 24 hours rather than 2. `--humidity` opens the humidity plot, as its button does. `--dark`
 //! uses the dark colours (the dashboard's "Dark mode" setting).
 
 use std::io::{Read, Write};
@@ -44,6 +45,7 @@ struct Args {
     record: Option<String>,
     plot: Option<usize>,
     day: bool,
+    humidity: bool,
     dark: bool,
 }
 
@@ -51,8 +53,8 @@ fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
     let (mut host, mut password, mut interval, mut png, mut status_file) =
         (None, None, 60, None, None);
-    let (mut history, mut record, mut plot, mut day, mut dark) =
-        (Vec::new(), None, None, false, false);
+    let (mut history, mut record, mut plot, mut day, mut humidity, mut dark) =
+        (Vec::new(), None, None, false, false, false);
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
@@ -69,6 +71,7 @@ fn parse_args() -> Result<Args, String> {
             "--record" => record = Some(value()?),
             "--plot" => plot = Some(value()?.parse().map_err(|_| "--plot needs a zone number")?),
             "--day" => day = true,
+            "--humidity" => humidity = true,
             "--dark" => dark = true,
             _ => return Err(format!("unknown argument {a}")),
         }
@@ -83,6 +86,7 @@ fn parse_args() -> Result<Args, String> {
         record,
         plot,
         day,
+        humidity,
         dark,
     })
 }
@@ -225,6 +229,7 @@ fn render_png(args: &Args, path: &str) -> Result<(), String> {
         ui.set_plot_zone(zone as i32);
     }
     ui.set_plot_day(args.day);
+    ui.set_humidity_open(args.humidity);
     ui.set_dark(args.dark);
     ui.show().map_err(|e| e.to_string())?;
 
@@ -267,6 +272,7 @@ fn run_window(args: Args) -> Result<(), String> {
         ui.set_plot_zone(zone as i32);
     }
     ui.set_plot_day(args.day);
+    ui.set_humidity_open(args.humidity);
     ui.set_dark(args.dark);
 
     // A message makes the poller fetch at once (after a boost) instead of waiting for the interval.

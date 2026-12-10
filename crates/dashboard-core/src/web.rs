@@ -9,6 +9,9 @@
 //! | `GET /update` | yes | firmware upload page |
 //! | `POST /api/update` | yes | firmware image body (as the thermostat; `?reboot=0` to stay up) |
 //! | `GET /api/status` | – | JSON status |
+//! | `POST /publish` | Bearer key | the thermostat's reading, as the backend takes it (see [`crate::publish`]) |
+//! | `GET /schedule` | Bearer key | the power-downs, as the backend's (see [`crate::powerdown`]) |
+//! | `GET/POST /power-down` | yes | add and remove power-downs |
 //!
 //! "yes" accepts a session cookie or HTTP Basic (`admin`, for scripts such as `xtask http-ota`).
 //! Until the admin password is set every page redirects to `/setup`.
@@ -26,6 +29,9 @@ use thermostat_core::webkit::{
     self, Notice, error, notice, read_form, receive_update, redirect, respond,
 };
 
+use crate::history::Stamp;
+use crate::powerdown::{self, PowerDown};
+use crate::publish::{self, Published};
 use crate::screen::{self, ScreenMode};
 use crate::settings::{MIN_BRIGHTNESS, Settings, Target, target};
 use crate::status::Status;
@@ -50,9 +56,13 @@ pub struct Discovered {
 pub struct DeviceStatus {
     pub uptime_s: u64,
     pub network: String<48>,
-    /// The last status read from the thermostat (kept after a failed fetch).
+    /// What the screen shows: the last reading published, or status read after a Boost (kept after
+    /// a failure).
     pub shown: Option<Status>,
     pub failure: Option<Failure>,
+    /// Readings published since the start, and the hostname of the thermostat that sent the last.
+    pub published: u32,
+    pub publisher: String<64>,
     pub heap_free: usize,
     /// Touch diagnostics: events read, failed reads, last event position (landscape x, y).
     pub touch_events: u32,
@@ -80,6 +90,10 @@ pub trait Platform: Ota {
     fn discovered(&self) -> Vec<Discovered, 8>;
     /// Restart soon (after the response has gone).
     fn request_reboot(&mut self);
+    /// Log and show a reading the thermostat published; returns its number, the reply's `id`.
+    fn publish(&mut self, reading: Published) -> u32;
+    /// Now, from the thermostat's last reading, with its UTC offset; `None` before the first.
+    fn now(&self) -> Option<Stamp>;
 }
 
 /// Serve one request on `sock`. `buf` must be [`BUF_LEN`] bytes.
@@ -106,6 +120,44 @@ pub async fn handle<S: Read + Write, P: Platform>(
                 status_json(w, version, &s, &st)
             })
             .await
+        }
+        (Method::Get, "/schedule") => {
+            if !publish::authorized(req.authorization, &s.publish_key) {
+                return bad_key(sock, page_buf).await;
+            }
+            let now = p.now().map(|t| t.utc);
+            if let Some(now) = now
+                && powerdown::prune(&mut s.power_downs, now)
+            {
+                // Not kept if the flash write fails: they are pruned again next time.
+                let _ = p.save_settings(&s);
+            }
+            let due = powerdown::due(&s.power_downs, now);
+            let tz = s.tz();
+            respond(sock, page_buf, 200, "application/json", &[], |w| {
+                powerdown::schedule_json(w, &due, &tz)
+            })
+            .await
+        }
+        (Method::Post, "/publish") => {
+            if !publish::authorized(req.authorization, &s.publish_key) {
+                return bad_key(sock, page_buf).await;
+            }
+            if req.content_length > publish::MAX_BODY {
+                return detail(sock, page_buf, 422, "body too long").await;
+            }
+            let body =
+                read_form(sock, &req, body_prefix, &mut page_buf[..publish::MAX_BODY]).await?;
+            match publish::parse(body.as_bytes()) {
+                Ok(reading) => {
+                    let id = p.publish(reading);
+                    respond(sock, page_buf, 201, "application/json", &[], |w| {
+                        write!(w, "{{\"id\":{id}}}")
+                    })
+                    .await
+                }
+                Err(why) => detail(sock, page_buf, 422, why).await,
+            }
         }
         (_, "/setup") if s.is_provisioned() => redirect(sock, page_buf, "/", None).await,
         (Method::Get, "/setup") => {
@@ -215,6 +267,32 @@ pub async fn handle<S: Read + Write, P: Platform>(
             })
             .await
         }
+        (Method::Get, "/power-down") => {
+            let now = p.now();
+            frame(sock, page_buf, "Power-downs", true, |w| {
+                power_down_page(w, &s, now, None)
+            })
+            .await
+        }
+        (Method::Post, "/power-down") => {
+            let form = read_form(sock, &req, body_prefix, &mut page_buf[..MAX_FORM]).await?;
+            let now = p.now();
+            let before = s.power_downs.clone();
+            let n = match change_power_downs(&mut s, form, now.map(|t| t.utc)) {
+                Ok(done) => match p.save_settings(&s) {
+                    Ok(()) => Notice::Ok(done),
+                    Err(_) => {
+                        s.power_downs = before;
+                        Notice::Err("Could not write the power-downs to flash.")
+                    }
+                },
+                Err(msg) => Notice::Err(msg),
+            };
+            frame(sock, page_buf, "Power-downs", true, |w| {
+                power_down_page(w, &s, now, Some(n))
+            })
+            .await
+        }
         (Method::Get, "/update") => {
             let version = p.running_version();
             let mut v: String<32> = String::new();
@@ -252,6 +330,32 @@ pub async fn handle<S: Read + Write, P: Platform>(
     }
 }
 
+/// The 401 for a missing or wrong Bearer key, as the backend's.
+async fn bad_key<S: Write>(sock: &mut S, buf: &mut [u8]) -> Result<(), HttpError> {
+    respond(
+        sock,
+        buf,
+        401,
+        "application/json",
+        &["WWW-Authenticate: Bearer"],
+        |w| w.write_str("{\"detail\":\"Invalid or missing API key\"}"),
+    )
+    .await
+}
+
+/// A JSON error reply as FastAPI gives them: `{"detail":"..."}`. `msg` needs no JSON escaping.
+async fn detail<S: Write>(
+    sock: &mut S,
+    buf: &mut [u8],
+    status: u16,
+    msg: &'static str,
+) -> Result<(), HttpError> {
+    respond(sock, buf, status, "application/json", &[], |w| {
+        write!(w, "{{\"detail\":\"{msg}\"}}")
+    })
+    .await
+}
+
 async fn frame<S: Write>(
     sock: &mut S,
     buf: &mut [u8],
@@ -259,9 +363,125 @@ async fn frame<S: Write>(
     nav: bool,
     content: impl FnOnce(&mut BufWriter<'_>) -> core::fmt::Result,
 ) -> Result<(), HttpError> {
-    const NAV: &str = "<nav><a href=/>Status</a><a href=/settings>Settings</a><a href=/update>Firmware</a>\
+    const NAV: &str = "<nav><a href=/>Status</a><a href=/power-down>Power-downs</a>\
+<a href=/settings>Settings</a><a href=/update>Firmware</a>\
 <form method=post action=/logout><button>Log out</button></form></nav>";
     webkit::page(sock, buf, "Dashboard", nav.then_some(NAV), title, content).await
+}
+
+/// Add a power-down (`start`, `end`: `datetime-local` values) or remove one (`remove=START-END`,
+/// Unix seconds, so a list reloaded elsewhere meanwhile can't remove the wrong one). Returns what
+/// was done.
+fn change_power_downs(
+    s: &mut Settings,
+    form: &str,
+    now: Option<u32>,
+) -> Result<&'static str, &'static str> {
+    if let Some(which) = http::form_value(form, "remove") {
+        let (start, end) = which
+            .split_once('-')
+            .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+            .ok_or("Unknown power-down.")?;
+        let at = s
+            .power_downs
+            .iter()
+            .position(|p| *p == PowerDown { start, end })
+            .ok_or("That power-down was already removed.")?;
+        s.power_downs.remove(at);
+        return Ok("Removed.");
+    }
+    let tz = s.tz();
+    let field = |name: &str| http::form_field::<24>(form, name).unwrap_or_default();
+    let (start, end) = (field("start"), field("end"));
+    if start.is_empty() || end.is_empty() {
+        return Err("Enter both a start and an end time.");
+    }
+    let (Some(start), Some(end)) = (
+        powerdown::parse_local(&start, &tz),
+        powerdown::parse_local(&end, &tz),
+    ) else {
+        return Err("Times are YYYY-MM-DDTHH:MM.");
+    };
+    if end <= start {
+        return Err("End must be after start.");
+    }
+    if now.is_some_and(|now| end <= now) {
+        return Err("That power-down has already ended.");
+    }
+    powerdown::add(&mut s.power_downs, PowerDown { start, end })?;
+    Ok("Added.")
+}
+
+fn power_down_page(
+    w: &mut BufWriter<'_>,
+    s: &Settings,
+    now: Option<Stamp>,
+    n: Option<Notice>,
+) -> core::fmt::Result {
+    notice(w, n)?;
+    let tz = s.tz();
+    write!(
+        w,
+        "<p>The thermostat holds its output off during these. It fetches them from \
+<code>/schedule</code> every 5 minutes with the publish API key: those not ended that start \
+within 3 days, at most {}. Times are in <code>{}</code> (Settings)",
+        powerdown::REPLY_MAX,
+        Escape(&s.timezone)
+    )?;
+    match now {
+        Some(t) => write!(w, ", now {}.</p>", powerdown::local_text(t.utc, &tz))?,
+        None => w.write_str("; the time is not known until the thermostat publishes.</p>")?,
+    }
+    if let Some(t) = now
+        && tz.offset_at(t.utc as i64).0 != t.offset_min as i32 * 60
+    {
+        w.write_str(
+            "<p class=err>The thermostat's readings are in a different time zone from this \
+setting: set the time zone under Settings as on the thermostat.</p>",
+        )?;
+    }
+    if s.power_downs.is_empty() {
+        w.write_str("<p>No power-downs scheduled.</p>")?;
+    } else {
+        w.write_str("<table>")?;
+        for p in &s.power_downs {
+            let state = match now.map(|t| t.utc) {
+                Some(now) if p.end < now => " (ended)",
+                Some(now) if p.start <= now => " (now)",
+                _ => "",
+            };
+            write!(
+                w,
+                "<tr><td>{} → {}{state}</td><td><form method=post action=/power-down class=b>\
+<input type=hidden name=remove value={}-{}><button>Remove</button></form></td></tr>",
+                powerdown::local_text(p.start, &tz),
+                powerdown::local_text(p.end, &tz),
+                p.start,
+                p.end
+            )?;
+        }
+        w.write_str("</table>")?;
+    }
+    if s.power_downs.len() < powerdown::MAX {
+        let mut min: String<24> = String::new();
+        if let Some(t) = now {
+            let _ = write!(min, " min={}", powerdown::local_input(t.utc, &tz));
+        }
+        write!(
+            w,
+            "<form method=post action=/power-down><fieldset><legend>Add</legend>\
+<label>Start<input type=datetime-local name=start{min} required></label>\
+<label>End<input type=datetime-local name=end{min} required></label>\
+<button>Add</button></fieldset></form>"
+        )?;
+    } else {
+        write!(
+            w,
+            "<p>{} power-downs is the most kept: remove one to add another.</p>",
+            powerdown::MAX
+        )?;
+    }
+    Ok(())
 }
 
 fn authenticate<P: Platform>(req: &Request<'_>, p: &mut P, s: &Settings) -> bool {
@@ -360,6 +580,23 @@ fn apply_settings<P: Platform>(
         s.thermostat_password = String::new();
     } else if !tp.is_empty() {
         s.thermostat_password = tp;
+    }
+    let key = field("publish_key")?;
+    if http::form_value(form, "clear_publish_key").is_some() {
+        s.publish_key = String::new();
+    } else if !key.is_empty() {
+        if !thermostat_core::remote::valid_key(&key) {
+            return Err("Publish API key: printable characters without spaces.");
+        }
+        s.publish_key = key;
+    }
+    let tz = http::form_field::<48>(form, "timezone")
+        .ok_or("The time zone is at most 48 characters.")?;
+    if !tz.is_empty() {
+        if thermostat_core::clock::TimeZone::parse(&tz).is_err() {
+            return Err("Time zone: a POSIX TZ string, e.g. GMT0BST,M3.5.0/1,M10.5.0 or UTC0.");
+        }
+        s.timezone = tz;
     }
 
     apply_screen(s, form)?;
@@ -498,12 +735,26 @@ fn settings_form(
         w,
         "<label>Thermostat admin password, for Boost ({}; leave empty to keep)\
 <input type=password name=thermostat_password maxlength=64 autocomplete=off></label>\
-<label><input type=checkbox name=clear_thermostat_password> Remove it</label></fieldset>",
+<label><input type=checkbox name=clear_thermostat_password> Remove it</label>\
+<label>Publish API key ({}; leave empty to keep)\
+<input type=password name=publish_key maxlength=64 autocomplete=new-password></label>\
+<label><input type=checkbox name=clear_publish_key> Remove it</label>\
+<p><small>The thermostat sends its readings here: on its settings page under Home server, give \
+this dashboard's IP address, publish path <code>/publish</code>, schedule path \
+<code>/schedule</code> and this key.</small></p>\
+<label>Time zone, for power-downs (POSIX TZ, as on the thermostat)\
+<input name=timezone value=\"{}\" maxlength=48 placeholder=GMT0BST,M3.5.0/1,M10.5.0></label></fieldset>",
         if s.thermostat_password.is_empty() {
             "not set"
         } else {
             "set"
-        }
+        },
+        if s.publish_key.is_empty() {
+            "not set: readings are refused"
+        } else {
+            "set"
+        },
+        Escape(&s.timezone)
     )?;
     screen_fieldset(w, s)?;
     w.write_str(
@@ -530,12 +781,17 @@ fn status_page(
         st.uptime_s / 60,
         ScreenState(st.backlight),
         Escape(&st.sd),
-        if s.thermostat.is_empty() {
-            String::<128>::try_from("not set: choose one under Settings").unwrap_or_default()
-        } else {
-            view::status_line(&s.thermostat, st.shown.as_ref(), st.failure)
+        match view::thermostat_name(&s.thermostat, &st.publisher) {
+            Some(host) => view::status_line(host, st.shown.as_ref(), st.failure),
+            None => String::<128>::try_from("no readings yet: see Publish API key under Settings")
+                .unwrap_or_default(),
         }
     )?;
+    write!(w, "<p>{} readings published since the start.", st.published)?;
+    if s.thermostat.is_empty() {
+        w.write_str(" Boost needs the thermostat's name or address under Settings.")?;
+    }
+    w.write_str("</p>")?;
     if let Some(shown) = &st.shown {
         w.write_str("<table>")?;
         for z in &shown.zones {
@@ -588,13 +844,17 @@ fn status_json(
         Some(Failure::Unreachable) => w.write_str("\"unreachable\"")?,
         Some(Failure::Http(code)) => write!(w, "\"http {code}\"")?,
         Some(Failure::BadStatus) => w.write_str("\"bad status\"")?,
+        Some(Failure::NoReadings) => w.write_str("\"no readings\"")?,
         None => w.write_str("null")?,
     }
     let zones = st.shown.as_ref().map_or(0, |x| x.zones.len());
     write!(
         w,
-        ",\"zones\":{zones},\"heap_free\":{},\"sd\":\"{}\",\"plot_readings\":{},\"backlight\":{},\
+        ",\"zones\":{zones},\"published\":{},\"publisher\":\"{}\",\"heap_free\":{},\"sd\":\"{}\",\
+\"plot_readings\":{},\"backlight\":{},\
 \"touch\":{{\"interrupts\":{},\"reads\":{},\"events\":{},\"errors\":{},\"last\":",
+        st.published,
+        Escape(&st.publisher),
         st.heap_free,
         Escape(&st.sd),
         st.plot_readings,
@@ -678,6 +938,8 @@ mod tests {
         image: StdVec<u8>,
         ota_len: u32,
         status: DeviceStatus,
+        published: StdVec<Published>,
+        now: Option<Stamp>,
     }
 
     impl Ota for Fake {
@@ -733,6 +995,156 @@ mod tests {
         fn request_reboot(&mut self) {
             self.reboot = true;
         }
+        fn publish(&mut self, reading: Published) -> u32 {
+            self.published.push(reading);
+            self.published.len() as u32
+        }
+        fn now(&self) -> Option<Stamp> {
+            self.now
+        }
+    }
+
+    fn stamp(text: &str) -> Stamp {
+        Stamp::parse(text).unwrap()
+    }
+
+    fn body(out: &str) -> &str {
+        out.split("\r\n\r\n").nth(1).unwrap()
+    }
+
+    #[test]
+    fn schedule_as_the_backend() {
+        let mut p = provisioned();
+        let get = |auth: &str| std::format!("GET /schedule HTTP/1.0\r\n{auth}\r\n");
+        // No key set, or the wrong one: refused, and nothing pruned.
+        p.settings.power_downs =
+            powerdown::PowerDowns::from_slice(&[PowerDown { start: 1, end: 2 }]).unwrap();
+        p.now = Some(stamp("2026-12-02T12:00:00Z"));
+        assert!(run(&mut p, &get(BEARER)).starts_with("HTTP/1.1 401"));
+        p.settings.publish_key = String::try_from("s3cret-key").unwrap();
+        assert!(
+            run(&mut p, &get("Authorization: Bearer nope\r\n"))
+                .ends_with("Invalid or missing API key\"}")
+        );
+        assert_eq!((p.settings.power_downs.len(), p.saves), (1, 0));
+
+        let now = p.now.unwrap().utc;
+        p.settings.timezone = String::try_from("GMT0BST,M3.5.0/1,M10.5.0").unwrap();
+        for (start, end) in [(now + 3600, now + 7200), (now - 600, now + 600)] {
+            powerdown::add(&mut p.settings.power_downs, PowerDown { start, end }).unwrap();
+        }
+        let out = run(&mut p, &get(BEARER));
+        assert!(
+            out.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json"),
+            "{out}"
+        );
+        assert_eq!(
+            body(&out),
+            r#"[{"start":"2026-12-02T11:50:00+00:00","end":"2026-12-02T12:10:00+00:00"},{"start":"2026-12-02T13:00:00+00:00","end":"2026-12-02T14:00:00+00:00"}]"#
+        );
+        // The ended one was pruned and saved; nothing to prune next time, so no save.
+        assert_eq!((p.settings.power_downs.len(), p.saves), (2, 1));
+        run(&mut p, &get(BEARER));
+        assert_eq!(p.saves, 1);
+        // Without a time yet (no reading since the start): the earliest, unpruned.
+        p.now = None;
+        assert!(
+            body(&run(&mut p, &get(BEARER)))
+                .starts_with(r#"[{"start":"2026-12-02T11:50:00+00:00""#)
+        );
+        p.settings.power_downs.clear();
+        assert_eq!(body(&run(&mut p, &get(BEARER))), "[]");
+    }
+
+    #[test]
+    fn power_down_page() {
+        let mut p = provisioned();
+        p.settings.timezone = String::try_from("GMT0BST,M3.5.0/1,M10.5.0").unwrap();
+        assert!(run(&mut p, "GET /power-down HTTP/1.1\r\n\r\n").contains("Location: /login"));
+        let page = run(
+            &mut p,
+            &std::format!("GET /power-down HTTP/1.1\r\n{BASIC}\r\n"),
+        );
+        assert!(page.contains("No power-downs scheduled.") && page.contains("not known until"));
+        assert!(
+            page.contains("name=start required>"),
+            "no min without the time"
+        );
+
+        p.now = Some(stamp("2026-06-30T12:00:00+01:00"));
+        let add = |start: &str, end: &str| {
+            post(
+                "/power-down",
+                &std::format!("start={start}&end={end}"),
+                BASIC,
+            )
+        };
+        let out = run(&mut p, &add("2026-07-01T09%3A00", "2026-07-01T13%3A30"));
+        assert!(out.contains("<p class=ok>Added.</p>"), "{out}");
+        assert!(out.contains("2026-07-01 09:00 → 2026-07-01 13:30</td>"));
+        assert!(out.contains("name=start min=2026-06-30T12:00 required>"));
+        // BST: 09:00 local is 08:00 UTC.
+        let added = p.settings.power_downs[0];
+        assert_eq!(added.start, stamp("2026-07-01T08:00:00Z").utc);
+        assert_eq!(p.saves, 1);
+
+        for (start, end, msg) in [
+            ("", "2026-07-01T10%3A00", "Enter both"),
+            (
+                "2026-07-01T10%3A00",
+                "2026-07-01T09%3A00",
+                "End must be after start",
+            ),
+            ("2026-06-29T10%3A00", "2026-06-29T11%3A00", "already ended"),
+            ("2026-07-01", "2026-07-02", "YYYY-MM-DDTHH:MM"),
+        ] {
+            assert!(run(&mut p, &add(start, end)).contains(msg), "{msg}");
+        }
+        assert_eq!((p.settings.power_downs.len(), p.saves), (1, 1));
+
+        // Shown as in progress, then removed.
+        p.now = Some(stamp("2026-07-01T10:00:00+01:00"));
+        let page = run(
+            &mut p,
+            &std::format!("GET /power-down HTTP/1.1\r\n{BASIC}\r\n"),
+        );
+        assert!(page.contains("13:30 (now)</td>"));
+        let remove = std::format!("remove={}-{}", added.start, added.end);
+        assert!(run(&mut p, &post("/power-down", &remove, BASIC)).contains("Removed."));
+        assert!(p.settings.power_downs.is_empty());
+        assert!(run(&mut p, &post("/power-down", &remove, BASIC)).contains("already removed"));
+
+        // A time zone that disagrees with the readings is pointed out.
+        p.settings.timezone = String::try_from("UTC0").unwrap();
+        let page = run(
+            &mut p,
+            &std::format!("GET /power-down HTTP/1.1\r\n{BASIC}\r\n"),
+        );
+        assert!(page.contains("different time zone"));
+    }
+
+    #[test]
+    fn time_zone_setting() {
+        let mut p = provisioned();
+        let base = "hostname=dashboard&ssid=&thermostat=";
+        let out = run(
+            &mut p,
+            &post("/settings", &std::format!("{base}&timezone=nowhere"), BASIC),
+        );
+        assert!(out.contains("a POSIX TZ string"));
+        assert_eq!(p.settings.timezone, "UTC0");
+        run(
+            &mut p,
+            &post(
+                "/settings",
+                &std::format!("{base}&timezone=GMT0BST%2CM3.5.0%2F1%2CM10.5.0"),
+                BASIC,
+            ),
+        );
+        assert_eq!(p.settings.timezone, "GMT0BST,M3.5.0/1,M10.5.0");
+        let page = run(&mut p, &post("/settings", base, BASIC));
+        assert!(page.contains("name=timezone value=\"GMT0BST,M3.5.0/1,M10.5.0\""));
+        assert!(page.ends_with("</html>"), "page cut short");
     }
 
     fn run(p: &mut Fake, req: &str) -> StdString {
@@ -919,12 +1331,15 @@ mod tests {
         p.status.failure = Some(Failure::Unreachable);
         p.status.sd = String::try_from("SDHC 31.9 GB, 3 readings logged").unwrap();
         p.status.backlight = 40;
+        p.status.published = 7;
+        p.status.publisher = String::try_from("thermostat").unwrap();
         let out = run(&mut p, "GET /api/status HTTP/1.1\r\n\r\n");
         let body = out.split("\r\n\r\n").nth(1).unwrap();
         assert_eq!(
             body,
             "{\"version\":\"0.1.0@dashboard\",\"uptime_s\":0,\"provisioned\":true,\"network\":\"wifi 192.168.88.60\",\
-\"thermostat\":\"thermostat\",\"updated\":\"19:06\",\"error\":\"unreachable\",\"zones\":2,\"heap_free\":0,\
+\"thermostat\":\"thermostat\",\"updated\":\"19:06\",\"error\":\"unreachable\",\"zones\":2,\"published\":7,\
+\"publisher\":\"thermostat\",\"heap_free\":0,\
 \"sd\":\"SDHC 31.9 GB, 3 readings logged\",\"plot_readings\":0,\"backlight\":40,\"touch\":{\"interrupts\":0,\"reads\":0,\"events\":0,\"errors\":0,\"last\":null}}"
         );
         let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
@@ -932,6 +1347,119 @@ mod tests {
         assert!(page.contains("<td>Screen</td><td>on, 40 %</td>"));
         assert!(page.contains("No reply from thermostat, last update 19:06"));
         assert!(page.contains("<b>Upstairs</b></td><td>17.5°C</td><td>set 17.8°C</td><td>Idle"));
+        assert!(page.contains("<p>7 readings published since the start.</p>"));
+
+        // No thermostat set: named as it names itself, and Boost needs it set.
+        p.settings.thermostat.clear();
+        p.status.failure = Some(Failure::NoReadings);
+        let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
+        assert!(page.contains("No readings from thermostat, last update 19:06"));
+        assert!(page.contains("Boost needs the thermostat's name or address"));
+        p.status.publisher.clear();
+        let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
+        assert!(page.contains("no readings yet"));
+    }
+
+    fn publish_req(body: &str, auth: &str) -> StdString {
+        std::format!(
+            "POST /publish HTTP/1.0\r\nHost: 192.168.88.158\r\n{auth}Content-Type: application/json\r\n\
+Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const BODY: &str = r#"{"thermostat":"thermostat","time":"2026-12-01T16:20:05+00:00","zones":[{"name":"Upstairs","temperature":19.1,"setpoint":20.0,"humidity":54.6,"output":true}],"output_disabled":false}"#;
+    const BEARER: &str = "Authorization: Bearer s3cret-key\r\n";
+
+    #[test]
+    fn publish_needs_the_key() {
+        // No key set: refused even with one, and before setup too.
+        let mut p = Fake::default();
+        let out = run(&mut p, &publish_req(BODY, BEARER));
+        assert!(out.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{out}");
+        assert!(out.contains("WWW-Authenticate: Bearer\r\n"));
+        assert!(out.ends_with("{\"detail\":\"Invalid or missing API key\"}"));
+
+        let mut p = provisioned();
+        p.settings.publish_key = String::try_from("s3cret-key").unwrap();
+        for auth in [
+            "",
+            "Authorization: Bearer wrong\r\n",
+            "Authorization: Basic s3cret-key\r\n",
+            BASIC,
+        ] {
+            assert!(
+                run(&mut p, &publish_req(BODY, auth)).starts_with("HTTP/1.1 401"),
+                "{auth}"
+            );
+        }
+        assert!(p.published.is_empty());
+    }
+
+    #[test]
+    fn publish_records_the_reading() {
+        let mut p = provisioned();
+        p.settings.publish_key = String::try_from("s3cret-key").unwrap();
+        let out = run(&mut p, &publish_req(BODY, BEARER));
+        assert!(out.starts_with("HTTP/1.1 201 Created\r\n"), "{out}");
+        assert!(out.ends_with("{\"id\":1}"));
+        assert_eq!(p.published, [publish::parse(BODY.as_bytes()).unwrap()]);
+        assert!(run(&mut p, &publish_req(BODY, BEARER)).ends_with("{\"id\":2}"));
+
+        let bad = BODY.replace("+00:00", "");
+        let out = run(&mut p, &publish_req(&bad, BEARER));
+        assert!(
+            out.starts_with("HTTP/1.1 422 Unprocessable Content\r\n"),
+            "{out}"
+        );
+        assert!(out.ends_with("{\"detail\":\"time is not ISO 8601 with a UTC offset\"}"));
+        let long = std::format!("{BODY}{}", " ".repeat(publish::MAX_BODY));
+        assert!(
+            run(&mut p, &publish_req(&long, BEARER)).ends_with("{\"detail\":\"body too long\"}")
+        );
+        assert_eq!(p.published.len(), 2);
+    }
+
+    #[test]
+    fn publish_key_setting() {
+        let mut p = provisioned();
+        let page = run(
+            &mut p,
+            &std::format!("GET /settings HTTP/1.1\r\n{BASIC}\r\n"),
+        );
+        assert!(page.contains("Publish API key (not set: readings are refused;"));
+        assert!(page.ends_with("</html>"), "page cut short");
+        let base = "hostname=dashboard&ssid=&thermostat=";
+        let out = run(
+            &mut p,
+            &post("/settings", &std::format!("{base}&publish_key=a+b"), BASIC),
+        );
+        assert!(out.contains("printable characters without spaces"));
+        run(
+            &mut p,
+            &post(
+                "/settings",
+                &std::format!("{base}&publish_key=s3cret-key"),
+                BASIC,
+            ),
+        );
+        assert_eq!(p.settings.publish_key, "s3cret-key");
+        // Empty keeps it; the box removes it.
+        let page = run(
+            &mut p,
+            &post("/settings", &std::format!("{base}&publish_key="), BASIC),
+        );
+        assert!(page.contains("Publish API key (set;"));
+        assert_eq!(p.settings.publish_key, "s3cret-key");
+        run(
+            &mut p,
+            &post(
+                "/settings",
+                &std::format!("{base}&publish_key=&clear_publish_key=on"),
+                BASIC,
+            ),
+        );
+        assert_eq!(p.settings.publish_key, "");
     }
 
     #[test]

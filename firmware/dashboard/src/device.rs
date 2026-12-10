@@ -1,10 +1,11 @@
-//! Shared device state: settings, sessions, updater, the thermostat status and what the network
-//! has found. Tasks reach it through [`Handle`]; all run on one executor, so a `NoopRawMutex`
-//! suffices and each access borrows the device briefly.
+//! Shared device state: settings, sessions, updater, the thermostat status, the SD card log and
+//! what the network has found. Tasks reach it through [`Handle`]; all run on one executor, so a
+//! `NoopRawMutex` suffices and each access borrows the device briefly.
 
 use core::cell::RefCell;
 
 use dashboard_core::history::History;
+use dashboard_core::publish::Published;
 use dashboard_core::settings::Settings;
 use dashboard_core::status::Status;
 use dashboard_core::view::Failure;
@@ -20,6 +21,8 @@ use heapless::{String, Vec};
 use thermostat_core::auth::Sessions;
 use thermostat_core::platform::{BootState, Ota, OtaError, image_board};
 use thermostat_core::store::{RecordLog, StoreError};
+
+use crate::sd::Log;
 
 pub const VERSION: &str = match option_env!("DASHBOARD_VERSION") {
     Some(v) => v,
@@ -47,13 +50,21 @@ pub struct Device {
     pub boot: BootState,
     ota_activity: Option<Instant>,
     pub network: String<48>,
-    /// The last status read from the thermostat, and the latest fetch's failure.
+    /// What the screen shows (the last reading published, or a status read after Boost), and
+    /// why it may be out of date.
     pub shown: Option<Status>,
     pub failure: Option<Failure>,
     /// Bumped whenever `shown`/`failure` change, so the screen knows to refresh.
     pub status_generation: u32,
+    /// Readings published since the start, when the last came, and the thermostat that sent it.
+    pub published: u32,
+    pub last_published: Option<Instant>,
+    pub publisher: String<64>,
     /// The last day of readings, for the zones' plots.
     pub history: History,
+    /// The SD card log, if there is a card; and whether the last day has been read back from it.
+    log: Option<Log>,
+    log_loaded: bool,
     /// The SD card log's state, for the status page.
     pub sd: String<64>,
     pub discovered: Vec<Discovered, 8>,
@@ -68,6 +79,7 @@ impl Device {
         store: RecordLog,
         settings_flash: SettingsFlash,
         mut updater: Updater<'static, NoopRawMutex, FlashStorage<'static>>,
+        log: Result<Log, String<64>>,
     ) -> Self {
         let boot = match updater.status() {
             Ok(BootStatus::Booted) => BootState::Booted,
@@ -88,8 +100,16 @@ impl Device {
             shown: None,
             failure: None,
             status_generation: 0,
+            published: 0,
+            last_published: None,
+            publisher: String::new(),
             history: History::new(),
-            sd: String::new(),
+            sd: match &log {
+                Ok(l) => l.describe(),
+                Err(why) => why.clone(),
+            },
+            log: log.ok(),
+            log_loaded: false,
             discovered: Vec::new(),
             boost_request: None,
             reboot_requested: false,
@@ -122,6 +142,37 @@ impl Device {
         }
         self.status_generation = self.status_generation.wrapping_add(1);
         SCREEN_WAKE.signal(());
+    }
+
+    /// A reading the thermostat published: on the card, in the plots and on the screen. The first
+    /// also sets the clock and brings back the last day from the card. Returns its number.
+    pub fn record(&mut self, reading: Published) -> u32 {
+        let sample = reading.sample.clone();
+        crate::clock::set(sample.time);
+        if let Some(log) = self.log.as_mut() {
+            if !self.log_loaded {
+                self.log_loaded = true;
+                let started = Instant::now();
+                self.history = log.load(sample.time);
+                log::info!(
+                    "sd: {} readings from the last day in {} ms",
+                    self.history.len(),
+                    started.elapsed().as_millis()
+                );
+            }
+            if let Err(e) = log.append(&sample) {
+                log.failures += 1;
+                log::warn!("sd: writing a reading failed: {e:?}");
+            }
+            self.sd = log.describe();
+        }
+        self.history.push(sample);
+        self.published = self.published.wrapping_add(1);
+        self.last_published = Some(Instant::now());
+        self.publisher = reading.thermostat.clone();
+        let status = reading.status(self.shown.as_ref());
+        self.fetched(Ok(status));
+        self.published
     }
 
     /// A thermostat answered an mDNS browse; keep the newest address per hostname.
@@ -262,6 +313,8 @@ impl Platform for Handle {
             network: d.network.clone(),
             shown: d.shown.clone(),
             failure: d.failure,
+            published: d.published,
+            publisher: d.publisher.clone(),
             heap_free: esp_alloc::HEAP.free(),
             touch_events: crate::screen::TOUCH_EVENTS.load(core::sync::atomic::Ordering::Relaxed),
             touch_errors: crate::screen::TOUCH_ERRORS.load(core::sync::atomic::Ordering::Relaxed),
@@ -286,5 +339,13 @@ impl Platform for Handle {
     fn request_reboot(&mut self) {
         self.with(|d| d.reboot_requested = true);
         SCREEN_WAKE.signal(());
+    }
+
+    fn publish(&mut self, reading: Published) -> u32 {
+        self.with(|d| d.record(reading))
+    }
+
+    fn now(&self) -> Option<dashboard_core::history::Stamp> {
+        crate::clock::now()
     }
 }

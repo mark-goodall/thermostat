@@ -6,14 +6,17 @@ syntax = "proto3";
 
 package thermodash;
 
-// One status read from the thermostat.
+// One reading the thermostat published (POST /publish). Older logs hold status reads instead,
+// without output_disabled, humidity or names.
 message Sample {
-  // UTC, seconds since 1970, from the thermostat's local_time.
+  // UTC, seconds since 1970, from the thermostat's local time.
   uint32 time = 1;
   // The thermostat's local time minus UTC, in minutes.
   sint32 utc_offset_min = 2;
   // In the thermostat's zone order.
   repeated Zone zones = 3;
+  // The output was off by hand or by a schedule window.
+  bool output_disabled = 4;
 }
 
 message Zone {
@@ -21,5 +24,9 @@ message Zone {
   // absent without a reading.
   optional sint32 temperature_cdeg = 1;
   optional sint32 setpoint_cdeg = 2;
+  // The zone's output (relay).
   bool heating = 3;
+  // Hundredths of a percent RH from the lead sensor; absent if it doesn't report humidity.
+  optional sint32 humidity_cpct = 4;
+  string name = 5;
 }

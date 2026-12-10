@@ -22,10 +22,12 @@ pub async fn respond<S: Write>(
 ) -> Result<(), HttpError> {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         303 => "See Other",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        422 => "Unprocessable Content",
         _ => "Internal Server Error",
     };
     let split = buf.len() - 512;

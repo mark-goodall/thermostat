@@ -4077,6 +4077,7 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f230481974d8a9771d7f256e8c52dcfd6cae099d9463150d6a690a4955706e33"
 dependencies = [
+ "heapless 0.9.3",
  "num-traits",
 ]
 

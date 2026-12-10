@@ -31,7 +31,8 @@ pub fn state_text(zone: &Zone) -> String<24> {
     s
 }
 
-/// Why the last status fetch failed.
+/// Why the thermostat's state may be out of date: a Boost or status request failed, or its
+/// readings have stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     /// No connection, or no complete reply (DNS, refused, timeout).
@@ -40,6 +41,13 @@ pub enum Failure {
     Http(u16),
     /// The reply wasn't a status we could read.
     BadStatus,
+    /// No reading has been published for a while.
+    NoReadings,
+}
+
+/// What to call the thermostat: the `thermostat` setting, else the hostname it publishes under.
+pub fn thermostat_name<'a>(setting: &'a str, publisher: &'a str) -> Option<&'a str> {
+    [setting, publisher].into_iter().find(|n| !n.is_empty())
 }
 
 /// The line under the dials: which thermostat, and when it last replied or why it can't be read.
@@ -56,6 +64,7 @@ pub fn status_line(host: &str, last: Option<&Status>, failure: Option<Failure>) 
                 Failure::Unreachable => write!(s, "No reply from {host}"),
                 Failure::Http(code) => write!(s, "{host} answered HTTP {code}"),
                 Failure::BadStatus => write!(s, "Unreadable status from {host}"),
+                Failure::NoReadings => write!(s, "No readings from {host}"),
             };
             match since {
                 Some(t) => write!(s, ", last update {t}"),
@@ -128,6 +137,10 @@ mod tests {
         assert_eq!(
             status_line(h, None, Some(Failure::BadStatus)),
             "Unreadable status from thermostat.local"
+        );
+        assert_eq!(
+            status_line(h, Some(&at), Some(Failure::NoReadings)),
+            "No readings from thermostat.local, last update 19:06"
         );
     }
 }

@@ -152,7 +152,7 @@ component Thermostat inherits VerticalBox {
     }
 
     Button {
-        height: 34px;
+        height: 46px;
         text: root.boosting ? "Cancel boost" : "Boost";
         clicked => {
             root.boost(!root.boosting);
@@ -363,6 +363,137 @@ component PlotScreen inherits Rectangle {
     }
 }
 
+// A zone's humidity over the last day, as SVG path commands in plot-area pixels.
+export struct HumidityLine {
+    name: string,
+    // The latest reading, e.g. "54%".
+    latest: string,
+    line: string,
+}
+
+// Every zone's humidity over the last day on one plot, like thermostat-backend's: 0-100 % RH, a
+// colour per zone named at the top. Tap anywhere to go back.
+component HumidityScreen inherits Rectangle {
+    in property <[HumidityLine]> lines;
+    in property <[Tick]> ticks;
+    in property <length> plot-width;
+    in property <length> plot-height;
+    callback close();
+
+    // The zone plots' layout, so the two screens line up.
+    property <length> left: 40px;
+    property <length> top: 34px;
+    property <length> label-height: 16px;
+    property <length> bar-top: root.top + root.plot-height + root.label-height + 8px;
+    property <[color]> colours: [#FF5C00, #2E86DE, #27AE60, #A55EEA];
+
+    TouchArea {
+        clicked => {
+            root.close();
+        }
+    }
+
+    Text {
+        x: 8px;
+        y: 4px;
+        height: 24px;
+        vertical-alignment: center;
+        font-size: 19px;
+        text: "Humidity, % RH";
+    }
+
+    HorizontalLayout {
+        x: 150px;
+        y: 4px;
+        width: root.width - self.x - 8px;
+        height: 24px;
+        alignment: end;
+        spacing: 14px;
+        for l[i] in root.lines: Text {
+            vertical-alignment: center;
+            font-size: 15px;
+            color: root.colours[mod(i, root.colours.length)];
+            text: l.name + " " + l.latest;
+        }
+    }
+
+    // Gridlines and labels every 20 % RH.
+    for h in [0, 20, 40, 60, 80, 100]: Rectangle {
+        Rectangle {
+            x: root.left;
+            y: root.top + (100 - h) / 100 * root.plot-height;
+            width: root.plot-width;
+            height: 1px;
+            background: Theme.grid;
+        }
+
+        Text {
+            x: 0px;
+            y: root.top + (100 - h) / 100 * root.plot-height - root.label-height / 2;
+            width: root.left - 6px;
+            height: root.label-height;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            font-size: 13px;
+            text: "\{h}";
+        }
+    }
+
+    for tick in root.ticks: Rectangle {
+        Rectangle {
+            x: root.left + tick.x;
+            y: root.top;
+            width: 1px;
+            height: root.plot-height;
+            background: Theme.grid;
+        }
+
+        Text {
+            x: root.left + tick.x - 20px;
+            y: root.top + root.plot-height + 3px;
+            width: 40px;
+            height: root.label-height;
+            horizontal-alignment: center;
+            font-size: 13px;
+            text: tick.text;
+        }
+    }
+
+    for l[i] in root.lines: Path {
+        x: root.left;
+        y: root.top;
+        width: root.plot-width;
+        height: root.plot-height;
+        viewbox-width: root.plot-width / 1px;
+        viewbox-height: root.plot-height / 1px;
+        commands: l.line;
+        stroke: root.colours[mod(i, root.colours.length)];
+        stroke-width: 2px;
+    }
+
+    if root.lines.length == 0: Text {
+        x: root.left;
+        y: root.top;
+        width: root.plot-width;
+        height: root.plot-height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: "No humidity readings yet";
+    }
+
+    Text {
+        x: 8px;
+        y: root.bar-top;
+        width: root.width - 16px;
+        height: 32px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        font-size: 13px;
+        color: #808080;
+        text: "Last 24 hours. Tap to go back";
+    }
+}
+
 export component AppWindow inherits Window {
     width: 480px;
     height: 320px;
@@ -385,6 +516,10 @@ export component AppWindow inherits Window {
     in-out property <int> plot-zone: -1;
     // The open plot shows the last 24 hours rather than 2.
     in-out property <bool> plot-day: false;
+    // Each zone with humidity readings, for the humidity plot (over the day, with day-ticks).
+    in property <[HumidityLine]> humidity: [];
+    // The humidity plot is open.
+    in-out property <bool> humidity-open: false;
     // Dark colours (the dashboard's "Dark mode" setting).
     in property <bool> dark: false;
     // The palette actually in use. It follows `dark` through the `changed` callback below, which
@@ -402,7 +537,19 @@ export component AppWindow inherits Window {
     // Boost a zone (on) or cancel its boost (off).
     callback boost(int, bool);
 
-    if root.plot-zone >= 0 && root.plot-zone < root.plots.length: PlotScreen {
+    if root.humidity-open: HumidityScreen {
+        width: 100%;
+        height: 100%;
+        lines: root.humidity;
+        ticks: root.day-ticks;
+        plot-width: root.plot-width;
+        plot-height: root.plot-height;
+        close => {
+            root.humidity-open = false;
+        }
+    }
+
+    if !root.humidity-open && root.plot-zone >= 0 && root.plot-zone < root.plots.length: PlotScreen {
         width: 100%;
         height: 100%;
         plot: root.plot-day ? root.day-plots[root.plot-zone] : root.plots[root.plot-zone];
@@ -418,7 +565,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    if root.plot-zone < 0 || root.plot-zone >= root.plots.length: VerticalBox {
+    if !root.humidity-open && (root.plot-zone < 0 || root.plot-zone >= root.plots.length): VerticalBox {
         width: 100%;
         height: 100%;
         HorizontalLayout {
@@ -451,11 +598,23 @@ export component AppWindow inherits Window {
             preferred-height: 300px;
         }
 
-        Text {
-            height: 18px;
-            horizontal-alignment: center;
-            font-size: 14px;
-            text: root.status-text;
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                width: 96px;
+                height: 32px;
+                text: "Humidity";
+                clicked => {
+                    root.humidity-open = true;
+                }
+            }
+
+            Text {
+                vertical-alignment: center;
+                horizontal-alignment: center;
+                font-size: 14px;
+                text: root.status-text;
+            }
         }
     }
 }

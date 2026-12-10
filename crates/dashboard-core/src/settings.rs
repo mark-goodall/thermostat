@@ -6,7 +6,9 @@
 
 use heapless::String;
 use thermostat_core::auth::PasswordHash;
+use thermostat_core::clock::TimeZone;
 
+use crate::powerdown::{self, PowerDown, PowerDowns};
 use crate::screen::ScreenMode;
 
 /// Record magic in the settings partition.
@@ -35,7 +37,17 @@ pub struct Settings {
     pub brightness: u8,
     /// When the screen is lit without a tap.
     pub screen: ScreenMode,
+    /// The key the thermostat sends with `POST /publish` (`Authorization: Bearer <key>`), as its
+    /// home server API key (and with `GET /schedule`). Empty: both are refused.
+    pub publish_key: Str64,
+    /// POSIX TZ string, as the thermostat's (`GMT0BST,M3.5.0/1,M10.5.0` for the UK): the time
+    /// zone power-downs are entered and shown in.
+    pub timezone: Str48,
+    /// When the thermostat's output is held off, sorted by start.
+    pub power_downs: PowerDowns,
 }
+
+pub type Str48 = String<48>;
 
 /// Dimmest backlight setting: low enough for a dark room, but still readable.
 pub const MIN_BRIGHTNESS: u8 = 5;
@@ -52,6 +64,9 @@ impl Default for Settings {
             dark: false,
             brightness: 100,
             screen: ScreenMode::AlwaysOn,
+            publish_key: String::new(),
+            timezone: String::try_from("UTC0").unwrap(),
+            power_downs: PowerDowns::new(),
         }
     }
 }
@@ -66,11 +81,25 @@ mod tag {
     pub const DARK: u8 = 7;
     pub const BRIGHTNESS: u8 = 8;
     pub const SCREEN: u8 = 9;
+    pub const PUBLISH_KEY: u8 = 10;
+    pub const TIMEZONE: u8 = 11;
+    pub const POWER_DOWNS: u8 = 12;
 }
 
 /// Largest encoded record.
-pub const MAX_ENCODED: usize =
-    9 * 3 + 32 + 32 + 32 + PasswordHash::ENCODED_LEN + 64 + 64 + 1 + 1 + 5;
+pub const MAX_ENCODED: usize = 12 * 3
+    + 32
+    + 32
+    + 32
+    + PasswordHash::ENCODED_LEN
+    + 64
+    + 64
+    + 1
+    + 1
+    + 5
+    + 64
+    + 48
+    + powerdown::MAX * powerdown::ENCODED_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
@@ -108,6 +137,21 @@ impl Settings {
         field(tag::DARK, &[self.dark as u8]);
         field(tag::BRIGHTNESS, &[self.brightness]);
         field(tag::SCREEN, &self.screen.to_bytes());
+        field(tag::PUBLISH_KEY, self.publish_key.as_bytes());
+        field(tag::TIMEZONE, self.timezone.as_bytes());
+        let mut downs = [0u8; powerdown::MAX * powerdown::ENCODED_LEN];
+        for (p, out) in self
+            .power_downs
+            .iter()
+            .zip(downs.chunks_mut(powerdown::ENCODED_LEN))
+        {
+            out[..4].copy_from_slice(&p.start.to_le_bytes());
+            out[4..].copy_from_slice(&p.end.to_le_bytes());
+        }
+        field(
+            tag::POWER_DOWNS,
+            &downs[..self.power_downs.len() * powerdown::ENCODED_LEN],
+        );
         pos
     }
 
@@ -146,10 +190,33 @@ impl Settings {
                     _ => return Err(DecodeError::BadValue),
                 },
                 tag::SCREEN => s.screen = ScreenMode::from_bytes(v).ok_or(DecodeError::BadValue)?,
+                tag::PUBLISH_KEY => s.publish_key = text(v)?,
+                tag::TIMEZONE => {
+                    s.timezone = text(v)?;
+                    TimeZone::parse(&s.timezone).map_err(|_| DecodeError::BadValue)?;
+                }
+                tag::POWER_DOWNS => {
+                    if v.len() % powerdown::ENCODED_LEN != 0 {
+                        return Err(DecodeError::BadValue);
+                    }
+                    s.power_downs.clear();
+                    for e in v.chunks(powerdown::ENCODED_LEN) {
+                        let start = u32::from_le_bytes(e[..4].try_into().unwrap());
+                        let end = u32::from_le_bytes(e[4..].try_into().unwrap());
+                        s.power_downs
+                            .push(PowerDown { start, end })
+                            .map_err(|_| DecodeError::BadValue)?;
+                    }
+                }
                 _ => {}
             }
         }
         Ok(s)
+    }
+
+    /// The time zone setting, parsed (it is checked when set, so UTC only stands in for a bug).
+    pub fn tz(&self) -> TimeZone {
+        TimeZone::parse(&self.timezone).unwrap_or(TimeZone::UTC)
     }
 
     /// The WiFi PSK as 64 hex digits, the form esp-radio takes a raw PSK in.
@@ -205,6 +272,16 @@ mod tests {
                 on: 7 * 60,
                 off: 23 * 60,
             },
+            publish_key: String::try_from("k3y").unwrap(),
+            timezone: String::try_from("GMT0BST,M3.5.0/1,M10.5.0").unwrap(),
+            power_downs: PowerDowns::from_slice(&[
+                PowerDown { start: 10, end: 20 },
+                PowerDown {
+                    start: 1_796_000_000,
+                    end: u32::MAX,
+                },
+            ])
+            .unwrap(),
         }
     }
 
@@ -213,13 +290,30 @@ mod tests {
         // As 0.1.5 wrote them: tags 1 to 6 only.
         let mut buf = [0u8; MAX_ENCODED];
         let n = full().encode(&mut buf);
-        let old = &buf[..n - (4 + 4 + 8)];
+        let power_downs = 3 + 2 * powerdown::ENCODED_LEN + 3 + full().timezone.len();
+        let publish_key = 3 + full().publish_key.len() + power_downs;
+        let old = &buf[..n - (4 + 4 + 8 + publish_key)];
         let s = Settings::decode(old).unwrap();
         assert_eq!(s.thermostat_password, full().thermostat_password);
         assert_eq!(
             (s.dark, s.brightness, s.screen),
             (false, 100, ScreenMode::AlwaysOn)
         );
+        // As 0.1.6 wrote them: no publish key.
+        let s = Settings::decode(&buf[..n - publish_key]).unwrap();
+        assert_eq!((s.dark, s.publish_key.as_str()), (true, ""));
+        // As 0.1.13 wrote them: no time zone or power-downs.
+        let s = Settings::decode(&buf[..n - power_downs]).unwrap();
+        assert_eq!(s.publish_key, "k3y");
+        assert_eq!((s.timezone.as_str(), s.power_downs.len()), ("UTC0", 0));
+        assert_eq!(
+            Settings::decode(&[11, 3, 0, b'x', b'y', b'z']),
+            Err(DecodeError::BadValue)
+        ); // not a time zone
+        assert_eq!(
+            Settings::decode(&[12, 3, 0, 1, 2, 3]),
+            Err(DecodeError::BadValue)
+        ); // not whole power-downs
         assert_eq!(
             Settings::decode(&[8, 1, 0, 101]),
             Err(DecodeError::BadValue)
@@ -242,8 +336,13 @@ mod tests {
             wifi_ssid: String::try_from("s".repeat(32).as_str()).unwrap(),
             thermostat: String::try_from("t".repeat(64).as_str()).unwrap(),
             thermostat_password: String::try_from("p".repeat(64).as_str()).unwrap(),
+            publish_key: String::try_from("k".repeat(64).as_str()).unwrap(),
+            timezone: String::try_from("AAAAAAAAAAAAAAA-12BBBBBBBBBBBBB,M3.5.0/1,M10.5.0").unwrap(),
+            power_downs: core::iter::repeat_n(PowerDown { start: 1, end: 2 }, powerdown::MAX)
+                .collect(),
             ..full()
         };
+        TimeZone::parse(&s.timezone).unwrap();
         let mut buf = [0u8; MAX_ENCODED + 8];
         let n = s.encode(&mut buf);
         assert!(n <= MAX_ENCODED);

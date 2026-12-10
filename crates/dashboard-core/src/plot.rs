@@ -10,10 +10,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use crate::history::{History, Sample, Stamp, WINDOW_S};
+use crate::history::{History, Sample, Stamp, WINDOW_S, ZoneSample};
 
 pub const MIN_C: f32 = 10.0;
 pub const MAX_C: f32 = 35.0;
+/// The humidity plot's scale is 0 to this, in % RH.
+pub const MAX_RH: f32 = 100.0;
 /// Readings further apart than this aren't joined (the dashboard reads every minute).
 pub const GAP_S: u32 = 5 * 60;
 /// The setpoint's dashes, in pixels.
@@ -131,34 +133,30 @@ fn corners(line: &mut Vec<(f32, f32)>) {
     *line = kept;
 }
 
-/// Zone `zone`'s plot from the history, over the `span` ending at the latest sample.
-pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> ZonePlot {
-    let mut plot = ZonePlot::default();
-    let Some(latest) = history.latest() else {
-        return plot;
-    };
-    let scale = Scale::new(area, latest.time.utc, span);
-    let reading = |s: &Sample| s.zones.get(zone).copied();
-    let samples = || history.samples().filter(|s| s.time.utc >= scale.start);
-
-    // Temperature: a line through the readings, broken where one is missing or late, with at most
-    // one point per pixel column (the last reading of a stretch is always drawn).
+/// A line through the readings `y` gives a height for (in pixels), broken where one is missing or
+/// late, with at most one point per pixel column (the last reading of a stretch is always drawn).
+fn line<'a>(
+    scale: &Scale,
+    samples: impl Iterator<Item = &'a Sample>,
+    y: impl Fn(&Sample) -> Option<f32>,
+) -> String {
+    let mut out = String::new();
     let mut previous: Option<u32> = None;
     let mut drawn_x = f32::NEG_INFINITY;
     let mut pending: Option<(f32, f32)> = None; // a point skipped as too close, kept for the end
-    for s in samples() {
-        match reading(s).and_then(|z| z.temperature) {
-            Some(t) => {
-                let at = (scale.x(s.time.utc), scale.y(t));
+    for s in samples {
+        match y(s) {
+            Some(y) => {
+                let at = (scale.x(s.time.utc), y);
                 let joined = previous.is_some_and(|p| s.time.utc - p <= GAP_S);
                 if !joined {
                     if let Some(p) = pending.take() {
-                        point(&mut plot.temperature, 'L', p);
+                        point(&mut out, 'L', p);
                     }
-                    point(&mut plot.temperature, 'M', at);
+                    point(&mut out, 'M', at);
                     drawn_x = at.0;
                 } else if at.0 - drawn_x >= 1.0 {
-                    point(&mut plot.temperature, 'L', at);
+                    point(&mut out, 'L', at);
                     drawn_x = at.0;
                     pending = None;
                 } else {
@@ -168,15 +166,48 @@ pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> Zone
             }
             None => {
                 if let Some(p) = pending.take() {
-                    point(&mut plot.temperature, 'L', p);
+                    point(&mut out, 'L', p);
                 }
                 previous = None;
             }
         }
     }
     if let Some(p) = pending {
-        point(&mut plot.temperature, 'L', p);
+        point(&mut out, 'L', p);
     }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// Zone `zone`'s humidity over the `span` ending at the latest sample, as a line on a fixed
+/// 0-100 % RH scale (like thermostat-backend's humidity plot); empty without humidity readings.
+pub fn humidity_line(history: &History, zone: usize, area: Area, span: Span) -> String {
+    let Some(latest) = history.latest() else {
+        return String::new();
+    };
+    let scale = Scale::new(area, latest.time.utc, span);
+    let samples = history.samples().filter(|s| s.time.utc >= scale.start);
+    line(&scale, samples, |s| {
+        let h = s.zones.get(zone)?.humidity? as f32 / 100.0;
+        Some((MAX_RH - h.clamp(0.0, MAX_RH)) / MAX_RH * area.height)
+    })
+}
+
+/// Zone `zone`'s plot from the history, over the `span` ending at the latest sample.
+pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> ZonePlot {
+    let mut plot = ZonePlot::default();
+    let Some(latest) = history.latest() else {
+        return plot;
+    };
+    let scale = Scale::new(area, latest.time.utc, span);
+    fn reading(s: &Sample, zone: usize) -> Option<&ZoneSample> {
+        s.zones.get(zone)
+    }
+    let samples = || history.samples().filter(|s| s.time.utc >= scale.start);
+
+    plot.temperature = line(&scale, samples(), |s| {
+        reading(s, zone)?.temperature.map(|t| scale.y(t))
+    });
 
     // Setpoint: held until the next reading (or for at most GAP_S), dashed.
     let mut line: Vec<(f32, f32)> = Vec::new();
@@ -189,7 +220,7 @@ pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> Zone
         line.clear();
     };
     for s in samples() {
-        let set = reading(s).and_then(|z| z.setpoint);
+        let set = reading(s, zone).and_then(|z| z.setpoint);
         if let Some((from, value)) = held {
             if s.time.utc - from <= GAP_S {
                 line.push((scale.x(s.time.utc), scale.y(value)));
@@ -233,7 +264,7 @@ pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> Zone
             shade(&mut plot.heating, start, p + GAP_S);
             run = None;
         }
-        let heating = reading(s).is_some_and(|z| z.heating);
+        let heating = reading(s, zone).is_some_and(|z| z.heating);
         match (run, heating) {
             (None, true) => run = Some(t),
             (Some(start), false) => {
@@ -248,7 +279,6 @@ pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> Zone
         shade(&mut plot.heating, start, latest.time.utc);
     }
     let trim = |s: &mut String| s.truncate(s.trim_end().len());
-    trim(&mut plot.temperature);
     trim(&mut plot.setpoint);
     trim(&mut plot.heating);
     plot
@@ -303,8 +333,10 @@ mod tests {
                 temperature: t,
                 setpoint: s,
                 heating,
+                ..Default::default()
             }])
             .unwrap(),
+            output_disabled: false,
         });
     }
 
@@ -377,6 +409,35 @@ mod tests {
         );
         // The setpoint at minute 4 is held for at most 5 minutes (to x 18), then the gap.
         assert!(!p.setpoint.contains("240.0"));
+    }
+
+    #[test]
+    fn humidity() {
+        let mut h = History::new();
+        assert_eq!(humidity_line(&h, 0, AREA, DAY), "");
+        let rh = |minute: u32, humidity: Option<i32>| Sample {
+            time: Stamp {
+                utc: T0 + minute * 60,
+                offset_min: 0,
+            },
+            zones: heapless::Vec::from_slice(&[ZoneSample {
+                humidity,
+                ..Default::default()
+            }])
+            .unwrap(),
+            output_disabled: false,
+        };
+        // 1 px per 6 minutes over a day; 0-100 % RH over 250 px.
+        h.push(rh(0, Some(5000)));
+        h.push(rh(5, Some(12000))); // clamped to 100 %
+        h.push(rh(10, None));
+        h.push(rh(1440, Some(0)));
+        assert_eq!(
+            humidity_line(&h, 0, AREA, DAY),
+            "M0.0 125.0 L0.8 0.0 M240.0 250.0"
+        );
+        // Another zone, or none with humidity: nothing.
+        assert_eq!(humidity_line(&h, 1, AREA, DAY), "");
     }
 
     #[test]

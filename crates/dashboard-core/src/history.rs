@@ -2,7 +2,8 @@
 //!
 //! Each reading is a protobuf `Sample` (schema in `history.proto`), written length-delimited (a
 //! varint length, then the message, as protobuf's `writeDelimitedTo`) to one file per local day:
-//! `LOG/YYYYMMDD.PB`. Times come from the thermostat's `local_time`, so the dashboard needs no clock.
+//! `LOG/YYYYMMDD.PB`. Times are the thermostat's, so the dashboard needs no clock. Readings come
+//! from the thermostat's publishes (see [`crate::publish`]) and hold what the backend stores.
 
 extern crate alloc;
 
@@ -16,14 +17,15 @@ use micropb::{
     WIRE_TYPE_LEN, WIRE_TYPE_VARINT,
 };
 
-use crate::status::{MAX_ZONES, Status};
+use crate::status::{MAX_ZONES, Status, ZoneName};
 
-/// How much is kept in RAM: the longest plot (24 h; about 1440 readings, 150 KiB in PSRAM).
+/// How much is kept in RAM: the longest plot (24 h; about 1440 readings, 600 KiB in PSRAM).
 pub const WINDOW_S: u32 = 24 * 3600;
 /// The log directory on the card.
 pub const DIR: &str = "LOG";
-/// Longest encoded sample, length prefix included (each zone is at most 16 bytes).
-pub const MAX_RECORD: usize = 128;
+/// Longest encoded sample, length prefix included (each zone is at most 88 bytes, 66 of them its
+/// name).
+pub const MAX_RECORD: usize = 384;
 
 /// A moment as the thermostat reported it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -80,6 +82,22 @@ impl Stamp {
         })
     }
 
+    /// RFC 3339 local time with its offset, e.g. `2026-12-02T19:06:40+00:00`.
+    pub fn rfc3339(&self) -> String<32> {
+        let (y, mo, d) = self.local_date();
+        let (h, mi, s) = self.local_time_of_day();
+        let sign = if self.offset_min < 0 { '-' } else { '+' };
+        let off = self.offset_min.unsigned_abs();
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}{sign}{:02}:{:02}",
+            off / 60,
+            off % 60
+        );
+        out
+    }
+
     /// Seconds since 1970 on the thermostat's local clock.
     pub fn local(&self) -> i64 {
         self.utc as i64 + self.offset_min as i64 * 60
@@ -123,12 +141,17 @@ pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
 }
 
 /// One zone in a [`Sample`].
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ZoneSample {
     /// Hundredths of a degree C, from the zone's lead sensor; `None` without a reading.
     pub temperature: Option<i32>,
     pub setpoint: Option<i32>,
+    /// The zone's output (relay).
     pub heating: bool,
+    /// Hundredths of a percent RH, from the lead sensor; `None` if it doesn't report humidity.
+    pub humidity: Option<i32>,
+    /// The zone's name on the thermostat; empty in readings logged before names were.
+    pub name: ZoneName,
 }
 
 impl ZoneSample {
@@ -141,14 +164,16 @@ impl ZoneSample {
     }
 }
 
-/// One status read: when, and each zone in the thermostat's order.
+/// One reading: when, each zone in the thermostat's order, and whether the output was disabled.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Sample {
     pub time: Stamp,
     pub zones: Vec<ZoneSample, MAX_ZONES>,
+    /// The thermostat's output was off by hand or by a schedule window.
+    pub output_disabled: bool,
 }
 
-fn centi(c: Option<f32>) -> Option<i32> {
+pub(crate) fn centi(c: Option<f32>) -> Option<i32> {
     // Readings are within a few hundred degrees; `as` saturates anything absurd.
     c.filter(|c| c.is_finite())
         .map(|c| (c * 100.0 + if c < 0.0 { -0.5 } else { 0.5 }) as i32)
@@ -165,9 +190,15 @@ impl Sample {
                 temperature: centi(z.temperature),
                 setpoint: centi(z.setpoint),
                 heating: z.heating,
+                humidity: None,
+                name: z.name.clone(),
             })
             .collect();
-        Some(Sample { time, zones })
+        Some(Sample {
+            time,
+            zones,
+            output_disabled: false,
+        })
     }
 
     /// Append this sample, length-delimited, to `out`; returns the bytes written.
@@ -200,16 +231,19 @@ impl Sample {
 const SAMPLE_TIME: u32 = 1;
 const SAMPLE_OFFSET: u32 = 2;
 const SAMPLE_ZONES: u32 = 3;
+const SAMPLE_OUTPUT_DISABLED: u32 = 4;
 const ZONE_TEMPERATURE: u32 = 1;
 const ZONE_SETPOINT: u32 = 2;
 const ZONE_HEATING: u32 = 3;
+const ZONE_HUMIDITY: u32 = 4;
+const ZONE_NAME: u32 = 5;
 
 const fn tag(field: u32, wire: u8) -> Tag {
     Tag::from_parts(field, wire)
 }
 
 impl MessageEncode for ZoneSample {
-    const MAX_SIZE: Result<usize, &'static str> = Ok(1 + 5 + 1 + 5 + 1 + 1);
+    const MAX_SIZE: Result<usize, &'static str> = Ok(1 + 5 + 1 + 5 + 1 + 1 + 1 + 5 + 1 + 1 + 64);
 
     fn encode<W: PbWrite>(&self, e: &mut PbEncoder<W>) -> Result<(), W::Error> {
         // proto3 `optional`: present (even when zero) iff Some.
@@ -225,6 +259,14 @@ impl MessageEncode for ZoneSample {
             e.encode_tag(tag(ZONE_HEATING, WIRE_TYPE_VARINT))?;
             e.encode_bool(true)?;
         }
+        if let Some(h) = self.humidity {
+            e.encode_tag(tag(ZONE_HUMIDITY, WIRE_TYPE_VARINT))?;
+            e.encode_sint32(h)?;
+        }
+        if !self.name.is_empty() {
+            e.encode_tag(tag(ZONE_NAME, WIRE_TYPE_LEN))?;
+            e.encode_string(&self.name)?;
+        }
         Ok(())
     }
 
@@ -232,6 +274,12 @@ impl MessageEncode for ZoneSample {
         self.temperature.map_or(0, |t| 1 + sizeof_sint32(t))
             + self.setpoint.map_or(0, |t| 1 + sizeof_sint32(t))
             + if self.heating { 2 } else { 0 }
+            + self.humidity.map_or(0, |h| 1 + sizeof_sint32(h))
+            + if self.name.is_empty() {
+                0
+            } else {
+                1 + sizeof_len_record(self.name.len())
+            }
     }
 }
 
@@ -248,6 +296,10 @@ impl MessageDecode for ZoneSample {
                 (ZONE_TEMPERATURE, WIRE_TYPE_VARINT) => self.temperature = Some(d.decode_sint32()?),
                 (ZONE_SETPOINT, WIRE_TYPE_VARINT) => self.setpoint = Some(d.decode_sint32()?),
                 (ZONE_HEATING, WIRE_TYPE_VARINT) => self.heating = d.decode_bool()?,
+                (ZONE_HUMIDITY, WIRE_TYPE_VARINT) => self.humidity = Some(d.decode_sint32()?),
+                (ZONE_NAME, WIRE_TYPE_LEN) => {
+                    d.decode_string(&mut self.name, micropb::Presence::Implicit)?
+                }
                 (_, wire) => d.skip_wire_value(wire)?,
             }
         }
@@ -256,7 +308,7 @@ impl MessageDecode for ZoneSample {
 }
 
 impl MessageEncode for Sample {
-    const MAX_SIZE: Result<usize, &'static str> = Ok(1 + 5 + 1 + 5 + MAX_ZONES * (1 + 1 + 16));
+    const MAX_SIZE: Result<usize, &'static str> = Ok(1 + 5 + 1 + 5 + MAX_ZONES * (1 + 1 + 86) + 2);
 
     fn encode<W: PbWrite>(&self, e: &mut PbEncoder<W>) -> Result<(), W::Error> {
         if self.time.utc != 0 {
@@ -270,6 +322,10 @@ impl MessageEncode for Sample {
         for z in &self.zones {
             e.encode_tag(tag(SAMPLE_ZONES, WIRE_TYPE_LEN))?;
             z.encode_len_delimited(e)?;
+        }
+        if self.output_disabled {
+            e.encode_tag(tag(SAMPLE_OUTPUT_DISABLED, WIRE_TYPE_VARINT))?;
+            e.encode_bool(true)?;
         }
         Ok(())
     }
@@ -290,7 +346,7 @@ impl MessageEncode for Sample {
             .iter()
             .map(|z| 1 + sizeof_len_record(z.compute_size()))
             .sum();
-        time + offset + zones
+        time + offset + zones + if self.output_disabled { 2 } else { 0 }
     }
 }
 
@@ -313,6 +369,9 @@ impl MessageDecode for Sample {
                     d.decode_submessage_delimited(&mut z)?;
                     // Zones past MAX_ZONES are dropped, as the status parser would refuse them.
                     let _ = self.zones.push(z);
+                }
+                (SAMPLE_OUTPUT_DISABLED, WIRE_TYPE_VARINT) => {
+                    self.output_disabled = d.decode_bool()?
                 }
                 (_, wire) => d.skip_wire_value(wire)?,
             }
@@ -397,6 +456,7 @@ mod tests {
             temperature: t,
             setpoint: s,
             heating,
+            ..Default::default()
         }
     }
 
@@ -404,6 +464,7 @@ mod tests {
         Sample {
             time: Stamp { utc, offset_min: 0 },
             zones: Vec::from_slice(zones).unwrap(),
+            output_disabled: false,
         }
     }
 
@@ -420,12 +481,11 @@ mod tests {
             (bst.offset_min, bst.local_date(), bst.local_time_of_day()),
             (60, (2026, 7, 1), (0, 30, 0))
         );
-        assert_eq!(
-            Stamp::parse("2026-01-01T00:00:00.123-05:30")
-                .unwrap()
-                .offset_min,
-            -330
-        );
+        let india = Stamp::parse("2026-01-01T00:00:00.123-05:30").unwrap();
+        assert_eq!(india.offset_min, -330);
+        assert_eq!(india.rfc3339(), "2026-01-01T00:00:00-05:30");
+        assert_eq!(bst.rfc3339(), "2026-07-01T00:30:00+01:00");
+        assert_eq!(s.rfc3339(), "2026-12-02T19:06:40+00:00");
         for bad in [
             "",
             "2026-12-02",
@@ -453,11 +513,15 @@ mod tests {
         let status = crate::status::parse(include_bytes!("../testdata/status-dual.json")).unwrap();
         let s = Sample::from_status(&status).unwrap();
         assert_eq!(s.time, Stamp::parse("2026-12-02T19:06:40+00:00").unwrap());
+        let named = |z: ZoneSample, name: &str| ZoneSample {
+            name: ZoneName::try_from(name).unwrap(),
+            ..z
+        };
         assert_eq!(
             s.zones.as_slice(),
             [
-                zone(Some(1750), Some(1780), false),
-                zone(Some(1900), Some(1900), false)
+                named(zone(Some(1750), Some(1780), false), "Upstairs"),
+                named(zone(Some(1900), Some(1900), false), "Downstairs")
             ]
         );
         let no_ntp = Status {
@@ -496,6 +560,39 @@ mod tests {
     }
 
     #[test]
+    fn record_bytes_with_publish_fields() {
+        // As record_bytes, from Python's protobuf for Sample(time=1796238400, output_disabled=True,
+        // zones=[Zone(temperature_cdeg=1750, heating=True, humidity_cpct=5460, name="Up")]).
+        let s = Sample {
+            zones: Vec::from_slice(&[ZoneSample {
+                temperature: Some(1750),
+                heating: true,
+                humidity: Some(5460),
+                name: ZoneName::try_from("Up").unwrap(),
+                ..Default::default()
+            }])
+            .unwrap(),
+            output_disabled: true,
+            ..sample(1796238400, &[])
+        };
+        let mut buf = [0u8; MAX_RECORD];
+        let n = s.encode_record(&mut buf);
+        assert_eq!(
+            &buf[..n],
+            [
+                22, // length
+                0x08, 0xC0, 0xD8, 0xC1, 0xD8, 0x06, // time
+                0x1A, 0x0C, 0x08, 0xAC, 0x1B, 0x18, 0x01, 0x20, 0xA8, 0x55, 0x2A, 0x02, b'U',
+                b'p', // zone 0
+                0x20, 0x01, // output_disabled
+            ]
+        );
+        let mut back = None;
+        assert_eq!(Sample::decode_records(&buf[..n], |s| back = Some(s)), n);
+        assert_eq!(back, Some(s));
+    }
+
+    #[test]
     fn records_round_trip_and_stop_at_a_torn_write() {
         let samples = [
             sample(100, &[zone(Some(0), Some(2000), true)]),
@@ -504,7 +601,8 @@ mod tests {
                     utc: 160,
                     offset_min: -60,
                 },
-                zones: Vec::from_slice(&[zone(None, None, false); MAX_ZONES]).unwrap(),
+                zones: core::iter::repeat_n(zone(None, None, false), MAX_ZONES).collect(),
+                output_disabled: true,
             },
             sample(220, &[]),
         ];
@@ -526,13 +624,19 @@ mod tests {
 
     #[test]
     fn largest_record_fits() {
-        let z = zone(Some(i32::MIN), Some(i32::MAX), true);
+        let z = ZoneSample {
+            humidity: Some(i32::MIN),
+            // Sixteen 4-byte characters.
+            name: ZoneName::try_from("\u{1F525}".repeat(16).as_str()).unwrap(),
+            ..zone(Some(i32::MIN), Some(i32::MAX), true)
+        };
         let s = Sample {
             time: Stamp {
                 utc: u32::MAX,
                 offset_min: i16::MIN,
             },
-            zones: Vec::from_slice(&[z; MAX_ZONES]).unwrap(),
+            zones: core::iter::repeat_n(z, MAX_ZONES).collect(),
+            output_disabled: true,
         };
         assert!(sizeof_len_record(s.compute_size()) <= MAX_RECORD);
         let mut buf = [0u8; MAX_RECORD];

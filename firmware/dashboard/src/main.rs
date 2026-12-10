@@ -1,8 +1,9 @@
 //! Dashboard firmware for the JC3248W535 (ESP32-S3, 16 MB flash, 8 MB PSRAM).
 //!
-//! Shows a thermostat's zones (from its `/api/status`, read every minute) on the touch screen, and
-//! boosts a zone from its Boost button. Tapping a zone's dial shows its last two hours (or day),
-//! logged to the SD card and read back after a restart. Settings (WiFi, which thermostat, passwords) are on the web
+//! Shows a thermostat's zones (from the readings it publishes each minute to `POST /publish`, as it
+//! would to the backend) on the touch screen, and boosts a zone from its Boost button. Tapping a
+//! zone's dial shows its last two hours (or day), logged to the SD card and read back after a
+//! restart. Settings (WiFi, which thermostat, passwords) are on the web
 //! UI; updates go over HTTP like the thermostat's.
 //!
 //! Boot flow: the embassy-boot-esp bootloader has already swapped in any staged update. If this
@@ -128,21 +129,8 @@ async fn main(spawner: Spawner) -> ! {
         &embassy_boot_esp::image::ESP32S3,
     );
 
-    static DEVICE: StaticCell<Shared> = StaticCell::new();
-    let dev = Handle(DEVICE.init(Mutex::new(RefCell::new(Device::new(
-        settings,
-        store,
-        settings_flash,
-        updater,
-    )))));
-    let boot = dev.with(|d| d.boot);
-    log::info!("boot state: {}", boot.as_str());
-    if dev.with(|d| !d.settings.is_provisioned()) {
-        log::info!("not provisioned: open the web UI to set the admin password");
-    }
-
     // Before the network: formatting a new card takes seconds, with the watchdog fed throughout.
-    let sd_log = match sd::start(
+    let sd_log = sd::start(
         sd::Pins {
             spi: peripherals.SPI3,
             cs: peripherals.GPIO10,
@@ -151,20 +139,25 @@ async fn main(spawner: Spawner) -> ! {
             miso: peripherals.GPIO13,
         },
         &mut || wdt.feed(),
-    ) {
-        Ok(log) => {
-            dev.with(|d| d.sd = log.describe());
-            Some(log)
-        }
-        Err(why) => {
-            dev.with(|d| d.sd = why);
-            None
-        }
-    };
+    );
+
+    static DEVICE: StaticCell<Shared> = StaticCell::new();
+    let dev = Handle(DEVICE.init(Mutex::new(RefCell::new(Device::new(
+        settings,
+        store,
+        settings_flash,
+        updater,
+        sd_log,
+    )))));
+    let boot = dev.with(|d| d.boot);
+    log::info!("boot state: {}", boot.as_str());
+    if dev.with(|d| !d.settings.is_provisioned()) {
+        log::info!("not provisioned: open the web UI to set the admin password");
+    }
 
     let stack = net::start(&spawner, peripherals.WIFI, dev).await;
     spawner.spawn(mdns::task(stack, dev).unwrap());
-    spawner.spawn(fetch::task(stack, dev, sd_log).unwrap());
+    spawner.spawn(fetch::task(stack, dev).unwrap());
     spawner.spawn(touch_int::task(peripherals.GPIO3).unwrap());
     for _ in 0..web::TASKS {
         spawner.spawn(web::task(stack, dev).unwrap());
@@ -205,15 +198,13 @@ async fn main(spawner: Spawner) -> ! {
     let mut confirmed = boot == BootState::Booted;
     loop {
         wdt.feed();
-        let (generation, host) = dev.with(|d| (d.status_generation, d.settings.thermostat.clone()));
+        let generation = dev.with(|d| d.status_generation);
         if shown_generation != Some(generation) {
             shown_generation = Some(generation);
             dev.with(|d| {
-                let host = if host.is_empty() {
-                    "No thermostat set: see the web UI"
-                } else {
-                    host.as_str()
-                };
+                let host =
+                    dashboard_core::view::thermostat_name(&d.settings.thermostat, &d.publisher)
+                        .unwrap_or("No readings yet: see the web UI");
                 dashboard_ui::show(&ui, host, d.shown.as_ref(), d.failure, &d.history);
             });
         }
@@ -251,6 +242,7 @@ async fn main(spawner: Spawner) -> ! {
         if screen.lit() && !lit {
             // Back to the dials, for whoever wakes it next.
             ui.set_plot_zone(-1);
+            ui.set_humidity_open(false);
         }
         screen.update(if lit { brightness } else { 0 });
 

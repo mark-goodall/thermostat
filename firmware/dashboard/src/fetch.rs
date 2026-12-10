@@ -1,5 +1,7 @@
-//! Reads the thermostat's status every minute, and sends Boost presses (then reads at once). Each
-//! reading is logged to the SD card and kept for the zones' two-hour plots.
+//! Sends Boost presses to the thermostat, then reads its status at once so the screen shows the
+//! Boost, and again each minute while a Boost counts down. Readings otherwise come from the
+//! thermostat's publishes (`POST /publish`, see `Device::record`); nothing read here is logged.
+//! This task also marks the readings missing once they stop.
 
 use core::fmt::Write as _;
 
@@ -12,10 +14,11 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::String;
 
 use crate::device::Handle;
-use crate::sd::Log;
-use dashboard_core::history::Sample;
 
-const INTERVAL: Duration = Duration::from_secs(60);
+/// How often a Boost counting down is read again.
+const COUNTDOWN_READ: Duration = Duration::from_secs(60);
+/// The thermostat publishes each minute; this long without a reading shows them as missing.
+const SILENT_AFTER: Duration = Duration::from_secs(3 * 60);
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The thermostat's status is about 1.1 KiB.
 const REPLY_MAX: usize = 4096;
@@ -100,66 +103,38 @@ async fn boost(stack: Stack<'static>, dev: Handle, zone: u8, on: bool) -> Result
 /// unreachable: the first browse answers a second or two after the network comes up.
 const FIND_FOR: Duration = Duration::from_secs(30);
 
-/// Keep a reading: on the card, and in the day the plots show. The first reading with a time also
-/// brings back the last day from the card.
-fn record(dev: Handle, log: &mut Option<Log>, loaded: &mut bool, status: &Status) {
-    let Some(sample) = Sample::from_status(status) else {
-        return; // the thermostat has no time yet
-    };
-    crate::clock::set(sample.time);
-    if !*loaded {
-        *loaded = true;
-        if let Some(log) = log.as_mut() {
-            let started = Instant::now();
-            let history = log.load(sample.time);
-            log::info!(
-                "sd: {} readings from the last day in {} ms",
-                history.len(),
-                started.elapsed().as_millis()
-            );
-            dev.with(|d| d.history = history);
-        }
-    }
-    if let Some(log) = log.as_mut() {
-        if let Err(e) = log.append(&sample) {
-            log.failures += 1;
-            log::warn!("sd: writing a reading failed: {e:?}");
-        }
-        dev.with(|d| d.sd = log.describe());
-    }
-    dev.with(|d| d.history.push(sample));
-}
-
 #[embassy_executor::task]
-pub async fn task(stack: Stack<'static>, dev: Handle, mut log: Option<Log>) {
-    let mut loaded = false;
-    let mut unresolved_since: Option<Instant> = None;
+pub async fn task(stack: Stack<'static>, dev: Handle) {
+    // When a Boost counting down is next read.
+    let mut countdown: Option<Instant> = None;
     loop {
-        // Wait for an address (polled: link_monitor is the stack's one config waiter).
-        while stack.config_v4().is_none() {
-            Timer::after(Duration::from_secs(1)).await;
-        }
-        if dev.with(|d| d.settings.thermostat.is_empty()) {
-            Timer::after(Duration::from_secs(2)).await;
+        Timer::after(Duration::from_millis(250)).await;
+        dev.with(|d| {
+            let silent = d
+                .last_published
+                .is_some_and(|t| t.elapsed() >= SILENT_AFTER);
+            if silent && d.failure.is_none() {
+                log::warn!("no reading published for {} s", SILENT_AFTER.as_secs());
+                d.fetched(Err(Failure::NoReadings));
+            }
+        });
+        let press = dev.with(|d| d.boost_request.take());
+        if press.is_none() && countdown.is_none_or(|t| Instant::now() < t) {
             continue;
         }
-        if destination(dev).is_none() {
-            // Not found by mDNS yet: look again shortly rather than in a minute.
-            if unresolved_since.get_or_insert_with(Instant::now).elapsed() < FIND_FOR {
-                Timer::after(Duration::from_secs(2)).await;
-                continue;
+        countdown = None;
+        if let Some((zone, on)) = press {
+            // Not found by mDNS yet (just after the network came up): wait for it a little.
+            let since = Instant::now();
+            while destination(dev).is_none() && since.elapsed() < FIND_FOR {
+                Timer::after(Duration::from_millis(500)).await;
             }
-        } else {
-            unresolved_since = None;
-        }
-        if let Some((zone, on)) = dev.with(|d| d.boost_request.take()) {
             match boost(stack, dev, zone, on).await {
                 Ok(()) => log::info!("boost zone {zone} {}", if on { "on" } else { "off" }),
                 Err(e) => {
                     log::warn!("boost zone {zone} failed: {e:?}");
+                    // Shown until the next reading.
                     dev.with(|d| d.fetched(Err(e)));
-                    // Show the failure until the next regular read.
-                    wait_for_next(dev).await;
                     continue;
                 }
             }
@@ -167,33 +142,18 @@ pub async fn task(stack: Stack<'static>, dev: Handle, mut log: Option<Log>) {
         let started = Instant::now();
         let result = read_status(stack, dev).await;
         match &result {
-            Ok(s) => log::info!(
-                "status: {} zone(s) in {} ms",
-                s.zones.len(),
-                started.elapsed().as_millis()
-            ),
+            Ok(s) => {
+                log::info!(
+                    "status: {} zone(s) in {} ms",
+                    s.zones.len(),
+                    started.elapsed().as_millis()
+                );
+                if s.zones.iter().any(|z| z.boost_remaining_s.is_some()) {
+                    countdown = Some(Instant::now() + COUNTDOWN_READ);
+                }
+            }
             Err(e) => log::warn!("status read failed: {e:?}"),
         }
-        if let Ok(status) = &result {
-            record(dev, &mut log, &mut loaded, status);
-        }
         dev.with(|d| d.fetched(result));
-        wait_for_next(dev).await;
-    }
-}
-
-/// Until the next minute, or sooner when Boost is pressed, the thermostat setting changes, or a
-/// thermostat that couldn't be found turns up on mDNS.
-async fn wait_for_next(dev: Handle) {
-    let setting = dev.with(|d| d.settings.thermostat.clone());
-    let was_found = destination(dev).is_some();
-    let until = Instant::now() + INTERVAL;
-    while Instant::now() < until {
-        if dev.with(|d| d.boost_request.is_some() || d.settings.thermostat != setting)
-            || (!was_found && destination(dev).is_some())
-        {
-            return;
-        }
-        Timer::after(Duration::from_millis(250)).await;
     }
 }

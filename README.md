@@ -295,23 +295,47 @@ A touch display that shows a thermostat's zones and boosts them: a Guition JC324
 (ESP32-S3 rev 0.2, 16 MB flash, 8 MB octal PSRAM, 320×480 AXS15231B QSPI panel, I2C touch).
 
 - **Screen:** one dial per zone (temperature, setpoint, Heating / Idle / Boost N min) with a
-  Boost button, and a line saying which thermostat and when it last answered. The UI is
+  Boost button, and a line saying which thermostat and when its last reading came ("No readings
+  from …" after 3 minutes without one). The UI is
   `crates/dashboard-ui/ui/dashboard.slint`, rendered landscape by Slint's software renderer.
   Tapping a dial opens that zone's last two hours, as thermostat-backend plots them
   (temperature, dashed setpoint, heating shaded, 10-35 °C); its "24 h" button shows the last day
-  instead, and tapping the plot goes back.
+  instead, and tapping the plot goes back. The Humidity button at the bottom left shows every
+  zone's humidity over the last day on one plot (0-100 % RH, a colour per zone, as the backend's
+  humidity plot; zones without humidity readings are left out); tapping it goes back.
 - **SD card:** each reading is appended to `LOG/YYYYMMDD.PB` (one file per local day), as
-  length-delimited protobuf `Sample`s (schema: `crates/dashboard-core/history.proto`; about 20
-  bytes a reading). After a restart the plots start from the card's last day. A card the
+  length-delimited protobuf `Sample`s (schema: `crates/dashboard-core/history.proto`), with what
+  the backend stores: time with its offset, `output_disabled`, and per zone name, temperature,
+  setpoint, humidity and output (about 25 bytes a zone). Logs from before publishing hold status
+  reads without names, humidity or `output_disabled`, and still load. After a restart the plots
+  start from the card's last day. `tools/db-to-sdlog.py thermostat.db OUT [--merge CARD/LOG]`
+  converts the backend's database into these files (OUT/LOG/YYYYMMDD.PB) to copy onto the card;
+  `--merge` keeps the card's own readings where the database has none within 30 s. A card the
   FAT driver can't read (no partition table, exFAT, damaged) is formatted FAT32; one that doesn't
   answer is left alone. SPI: CS 10, MOSI 11, SCK 12, MISO 13. The card's state is on the status
   page and in `/api/status` (`sd`).
-- **Thermostat:** reads `/api/status` every minute (5.5 s after start-up on the bench). Boost
-  sends `POST /api/boost` with the thermostat's admin password (HTTP Basic), then reads again.
-  The thermostat is named in the settings by hostname (found by mDNS browsing
-  `_thermostat._tcp`) or `a.b.c.d[:port]`.
+- **Readings:** the thermostat publishes to the dashboard as it would to the backend:
+  `POST /publish` with `Authorization: Bearer <key>` and the same JSON body, answered as the
+  backend answers (`201 {"id": n}`, `401`, `422 {"detail": …}`). Set the key under Settings
+  (Publish API key), then on the thermostat's settings page under Home server give the
+  dashboard's IP address (the thermostat takes no names there), publish path `/publish` and the
+  same key. Unlike the backend, a zone's
+  `temperature` and `setpoint` may be `null`, as the thermostat sends them without a fresh
+  reading.
+- **Power-downs:** `GET /schedule` with the same key answers as the backend's: ended power-downs
+  are deleted, then up to 4 that haven't ended and start within 3 days are returned, earliest
+  first (`[{"start": …, "end": …}]`, with offsets). Set the thermostat's schedule path to
+  `/schedule`. Add and remove them on the Power-downs page, in the time zone set under Settings
+  (POSIX TZ, as on the thermostat; `UTC0` until set). Up to 16 are kept, in flash with the
+  settings. Before the first reading after a start the dashboard has no clock, so it sends the
+  earliest 4 unpruned (the thermostat drops ended ones itself).
+- **Boost:** sends `POST /api/boost` to the thermostat with its admin password (HTTP Basic), then
+  reads its `/api/status` to show the Boost, and again each minute while one counts down. The
+  thermostat is named in the settings by hostname (found by mDNS browsing `_thermostat._tcp`) or
+  `a.b.c.d[:port]`.
 - **Web UI:** as the thermostat's: first-boot setup of the admin password (user `admin`), login,
-  settings (name, WiFi, thermostat, passwords), firmware upload, `/api/status`. Setup access point
+  settings (name, WiFi, thermostat, passwords, publish key, time zone), power-downs, firmware
+  upload, `/api/status`. Setup access point
   `dashboard-XXXX` at http://192.168.4.1/ when no WiFi is configured.
 - **Updates:** the same bootloader (embassy-boot-esp, ESP32-S3 support), image format and
   `xtask http-ota`; images carry `@dashboard` and the ESP32-S3 chip id, so neither device accepts

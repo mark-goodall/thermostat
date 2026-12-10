@@ -329,6 +329,14 @@ impl TimeZone {
         Ok(tz)
     }
 
+    /// The standard and daylight UTC offsets (seconds east); the same twice without DST.
+    pub fn offsets(&self) -> (i32, i32) {
+        (
+            self.std_offset_s,
+            self.dst.map_or(self.std_offset_s, |d| d.offset_s),
+        )
+    }
+
     /// UTC offset (seconds east) and whether DST applies at `unix_s`.
     pub fn offset_at(&self, unix_s: i64) -> (i32, bool) {
         let Some(dst) = self.dst else {
