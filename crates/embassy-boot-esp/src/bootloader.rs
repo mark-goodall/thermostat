@@ -478,6 +478,13 @@ pub fn run(config: Config) -> ! {
         Ok(p) => p,
         Err(_) => halt("flash error while preparing boot"),
     };
+    if let Some(bytes) = prepared.swapped {
+        println!(
+            "swap: {} KiB of the {} KiB slot",
+            bytes / 1024,
+            parts.active.size / 1024
+        );
+    }
     let state = match prepared.state {
         State::Boot => "boot",
         State::Swap => "swapped (trial)",

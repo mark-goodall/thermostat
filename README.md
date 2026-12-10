@@ -44,7 +44,12 @@ driving the zone relay on GPIO16, with a status LED on GPIO23.
    for update.
 2. On reset the bootloader swaps `dfu` and `active` page by page. Progress
    is journalled in `bootstate`, so a power cut during the swap resumes on
-   the next boot.
+   the next boot. Only the new image's length is swapped, not the whole
+   slot: the length is recorded in the last 32 bytes of `bootstate` before
+   the first page moves, so it stays the same if the swap is resumed. Pages
+   beyond it are never touched, so a revert still restores the whole of a
+   longer old image. A swap begun by an older bootloader (no record) carries
+   on over the whole slot.
 3. The new image boots on **trial**. It confirms itself once the network has
    been up for 10 s. If it crashes or hangs first, the watchdog resets the
    chip and the bootloader swaps the old image back.
@@ -339,7 +344,9 @@ A touch display that shows a thermostat's zones and boosts them: a Guition JC324
   `dashboard-XXXX` at http://192.168.4.1/ when no WiFi is configured.
 - **Updates:** the same bootloader (embassy-boot-esp, ESP32-S3 support), image format and
   `xtask http-ota`; images carry `@dashboard` and the ESP32-S3 chip id, so neither device accepts
-  the other's. The swap of the 6 MiB slot takes about 4.5 minutes.
+  the other's. The swap covers only the new image (about 1.6 MB, a quarter of the 6 MiB slot);
+  with the whole-slot bootloader it took about 4.5 minutes. The bootloader is only updated over
+  USB (`xtask flash`).
 
 ```sh
 cargo xtask build --release --board dashboard          # -> target/images/dashboard/
