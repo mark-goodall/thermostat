@@ -1548,6 +1548,7 @@ dependencies = [
  "embassy-sync 0.8.0",
  "embedded-storage",
  "esp-rom-sys",
+ "esp32s3 0.37.0",
  "log",
  "sha2 0.10.9",
 ]

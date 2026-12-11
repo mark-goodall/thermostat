@@ -41,6 +41,8 @@ pub extern "C" fn _start() -> ! {
     bootloader::run(Config {
         flash_size: FLASH_SIZE,
         always_verify: false,
+        // The only ESP32-S3 board is the dashboard: its panel shows the swap's progress.
+        swap_progress: cfg!(feature = "esp32s3"),
     })
 }
 

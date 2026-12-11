@@ -18,10 +18,13 @@
 pub mod boot;
 pub mod image;
 pub mod partition;
+pub mod progress;
 pub mod updater;
 
 #[cfg(feature = "bootloader")]
 pub mod bootloader;
+#[cfg(feature = "bootloader-s3-panel")]
+pub mod panel;
 
 pub use embassy_boot::State;
 pub use updater::{BootStatus, UpdateError, Updater};

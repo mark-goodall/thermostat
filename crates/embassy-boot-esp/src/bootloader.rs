@@ -54,6 +54,9 @@ pub struct Config {
     pub flash_size: u32,
     /// Hash the active image on every boot, not only after a swap.
     pub always_verify: bool,
+    /// Draw the swap's progress on the dashboard's panel (feature `bootloader-s3-panel`; see
+    /// [`crate::progress`]).
+    pub swap_progress: bool,
 }
 
 /// Console output through the ROM UART routine (UART0, as set up by the ROM).
@@ -134,6 +137,7 @@ impl NorFlash for RomFlash {
     fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
         for sector in from / 4096..to / 4096 {
             check(unsafe { esp_rom_spiflash_erase_sector(sector) })?;
+            swap_progress();
         }
         Ok(())
     }
@@ -423,6 +427,21 @@ unsafe fn jump(entry: u32) -> ! {
     }
 }
 
+/// The swap's progress, counted in flash erases, while it is drawn on a panel.
+static mut PROGRESS: Option<crate::progress::Counter> = None;
+
+/// After each sector erase: grow the bar on the panel when it has gained a column.
+fn swap_progress() {
+    // SAFETY: single-threaded; only touched here and in `run`.
+    let progress = unsafe { &mut *(&raw mut PROGRESS) };
+    if let Some(filled) = progress.as_mut().and_then(|p| p.erased()) {
+        #[cfg(feature = "bootloader-s3-panel")]
+        crate::panel::draw(filled);
+        #[cfg(not(feature = "bootloader-s3-panel"))]
+        let _ = filled;
+    }
+}
+
 #[repr(align(32))]
 struct Aligned([u8; 4096]);
 static mut SCRATCH: Aligned = Aligned([0; 4096]);
@@ -466,6 +485,32 @@ pub fn run(config: Config) -> ! {
         parts.state.offset,
         parts.state.size
     );
+
+    // embassy-boot's swap magic (0xF0 in each byte of the first word): a swap or revert is due.
+    let mut magic = [0u8; 4];
+    let swap_due = flash
+        .lock(|f| f.borrow_mut().read(parts.state.offset, &mut magic))
+        .is_ok()
+        && magic == [0xF0; 4];
+    #[cfg(feature = "bootloader-s3-panel")]
+    if swap_due && config.swap_progress {
+        use embassy_embedded_hal::flash::partition::BlockingPartition;
+        // The swap's length (recorded now if it isn't yet; `boot::prepare` reads the same) gives
+        // its erases: one in each partition a page.
+        let size = boot::swap_size(
+            &mut BlockingPartition::new(&flash, parts.dfu.offset, parts.dfu.size),
+            &mut BlockingPartition::new(&flash, parts.state.offset, parts.state.size),
+            parts.active.size,
+        );
+        if let Ok(size) = size {
+            crate::panel::init();
+            crate::panel::draw(0);
+            unsafe { *(&raw mut PROGRESS) = Some(crate::progress::Counter::new(2 * size / 4096)) };
+            println!("swap progress on the panel: {} erases", 2 * size / 4096);
+        }
+    }
+    #[cfg(not(feature = "bootloader-s3-panel"))]
+    let _ = (swap_due, config.swap_progress);
 
     let prepared = match boot::prepare(
         &flash,

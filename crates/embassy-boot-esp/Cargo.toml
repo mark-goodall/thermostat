@@ -14,6 +14,8 @@ bootloader = ["dep:esp-rom-sys"]
 # The chip the bootloader runs on; exactly one, with `bootloader`.
 esp32 = ["esp-rom-sys?/esp32"]
 esp32s3 = ["esp-rom-sys?/esp32s3"]
+# The ESP32-S3 bootloader draws the swap's progress on the dashboard's panel (SPI2 via the PAC).
+bootloader-s3-panel = ["bootloader", "esp32s3", "dep:esp32s3-pac"]
 log = ["dep:log"]
 
 [dependencies]
@@ -24,6 +26,8 @@ embassy-sync = { workspace = true }
 sha2 = { workspace = true }
 log = { workspace = true, optional = true }
 esp-rom-sys = { version = "0.1.5", optional = true }
+# Register access only (no runtime): the bootloader has no HAL.
+esp32s3-pac = { package = "esp32s3", version = "0.37", optional = true, default-features = false }
 
 [dev-dependencies]
 embassy-boot-esp = { path = ".", features = ["std"] }

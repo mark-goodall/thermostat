@@ -15,7 +15,8 @@ bench = false
 # The thermostat's ESP32; the dashboard builds with --no-default-features --features esp32s3.
 default = ["esp32"]
 esp32 = ["embassy-boot-esp/esp32"]
-esp32s3 = ["embassy-boot-esp/esp32s3"]
+# The ESP32-S3 board is the dashboard: draw the swap's progress on its panel.
+esp32s3 = ["embassy-boot-esp/esp32s3", "embassy-boot-esp/bootloader-s3-panel"]
 
 [dependencies]
 embassy-boot-esp = { workspace = true, features = ["bootloader"] }
