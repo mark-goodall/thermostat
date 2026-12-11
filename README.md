@@ -326,7 +326,11 @@ A touch display that shows a thermostat's zones and boosts them: a Guition JC324
   dashboard's IP address (the thermostat takes no names there), publish path `/publish` and the
   same key. Unlike the backend, a zone's
   `temperature` and `setpoint` may be `null`, as the thermostat sends them without a fresh
-  reading.
+  reading. A reading the server doesn't take (no connection, no reply, 408, 429, 5xx) is kept:
+  the thermostat queues up to 10, the oldest dropped first, tries the oldest once a minute and
+  sends the lot, oldest first, as soon as one is taken; a reading refused with another 4xx is
+  dropped. The thermostat's status shows how many are queued (`server.queued` in
+  `/api/status`).
 - **Power-downs:** `GET /schedule` with the same key answers as the backend's: ended power-downs
   are deleted, then up to 4 that haven't ended and start within 3 days are returned, earliest
   first (`[{"start": …, "end": …}]`, with offsets). Set the thermostat's schedule path to

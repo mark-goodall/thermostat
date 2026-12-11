@@ -990,6 +990,7 @@ fn remote_json(
         Some(ok) => write!(w, "{ok}")?,
         None => w.write_str("null")?,
     }
+    write!(w, ",\"queued\":{}", r.queued)?;
     w.write_str(",\"schedule_fetched\":")?;
     match r.fetched_at {
         Some(t) => write!(w, "\"{}\"", tz.local(t))?,
@@ -1051,6 +1052,9 @@ fn remote_row(
             (Some(true), _) => w.write_str("publish: ok")?,
             (Some(false), Some(e)) => write!(w, "{}", Escape(e))?,
             (Some(false), None) => w.write_str("publish: failed")?,
+        }
+        if r.queued > 0 {
+            write!(w, " <small>({} queued)</small>", r.queued)?;
         }
     }
     if !s.schedule_path.is_empty() {
@@ -2638,13 +2642,32 @@ mod tests {
             json.contains(
                 "\"scheduled_off\":true,\"off_windows\":[{\"start\":\"2026-12-01T22:00:00+00:00\",\
 \"end\":\"2026-12-01T23:00:00+00:00\"},{\"start\":\"2026-12-02T06:00:00+00:00\",\
-\"end\":\"2026-12-02T07:15:00+00:00\"}],\"server\":{\"published_ok\":true,\
+\"end\":\"2026-12-02T07:15:00+00:00\"}],\"server\":{\"published_ok\":true,\"queued\":0,\
 \"schedule_fetched\":\"2026-12-01T22:20:00+00:00\",\"publish_error\":null,\
 \"schedule_error\":\"schedule: HTTP 401\"}"
             ),
             "{json}"
         );
         assert!(!json.contains("s3cret"), "no key in the status");
+        // Readings waiting for the server.
+        p.remote.published_ok = Some(false);
+        p.remote.publish_error = Some(crate::remote::error(format_args!(
+            "publish: cannot connect"
+        )));
+        p.remote.queued = 3;
+        let html = get(&mut p, "/", &cookie).text();
+        assert!(
+            html.contains("publish: cannot connect <small>(3 queued)</small>"),
+            "{html}"
+        );
+        assert!(
+            get(&mut p, "/api/status", "")
+                .text()
+                .contains("\"published_ok\":false,\"queued\":3,")
+        );
+        p.remote.published_ok = Some(true);
+        p.remote.publish_error = None;
+        p.remote.queued = 0;
         let html = get(&mut p, "/login", "").text();
         assert!(
             html.contains("<b>OFF</b> <small>(off window)</small>"),

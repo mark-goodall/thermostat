@@ -29,6 +29,31 @@ pub const PUBLISH_MS: u64 = 60_000;
 /// Schedule fetch interval, once a fetch has succeeded (failures retry each minute).
 pub const SCHEDULE_MS: u64 = 5 * 60_000;
 
+/// Most publishes kept while the server can't be reached; the oldest go first.
+pub const MAX_QUEUED: usize = 10;
+
+/// What a publish's reply means for the reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Accepted (2xx): done with it.
+    Sent,
+    /// Refused for good (a 4xx other than 408 and 429, e.g. a wrong key or a body the server
+    /// rejects): dropped, so it can't hold up the readings behind it.
+    Refused,
+    /// Not taken (no connection, no reply, 408, 429, 5xx): kept, and sent again later.
+    Retry,
+}
+
+/// `status`: the reply's HTTP status, `None` if there was no reply.
+pub fn outcome(status: Option<u16>) -> Outcome {
+    match status {
+        Some(200..=299) => Outcome::Sent,
+        Some(408 | 429) => Outcome::Retry,
+        Some(400..=499) => Outcome::Refused,
+        _ => Outcome::Retry,
+    }
+}
+
 /// A period, in Unix seconds, during which every relay is held off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
@@ -55,6 +80,8 @@ pub struct State {
     /// The last failure, cleared by the next success of the same kind.
     pub publish_error: Option<Error>,
     pub schedule_error: Option<Error>,
+    /// Readings waiting to be published (at most [`MAX_QUEUED`]).
+    pub queued: u8,
 }
 
 /// A failure description, e.g. "schedule: HTTP 401".
@@ -620,6 +647,24 @@ mod tests {
                 )) && out.ends_with(r#""output_disabled":true}"#),
                 "{out}"
             );
+        }
+    }
+
+    #[test]
+    fn publish_outcomes() {
+        for (status, want) in [
+            (Some(200), Outcome::Sent),
+            (Some(201), Outcome::Sent),
+            (Some(401), Outcome::Refused),
+            (Some(404), Outcome::Refused),
+            (Some(422), Outcome::Refused),
+            (Some(408), Outcome::Retry),
+            (Some(429), Outcome::Retry),
+            (Some(500), Outcome::Retry),
+            (Some(503), Outcome::Retry),
+            (None, Outcome::Retry),
+        ] {
+            assert_eq!(outcome(status), want, "{status:?}");
         }
     }
 

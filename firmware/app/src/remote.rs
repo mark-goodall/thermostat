@@ -3,6 +3,9 @@
 //! path every 5 minutes (each minute after a failure, so a board that restarts
 //! while the server is down picks its windows up as soon as it is back).
 //!
+//! Readings the server doesn't take are queued (up to `remote::MAX_QUEUED`, the
+//! oldest dropped first) and sent, oldest first, once the server takes them again.
+//!
 //! Buffers come from the heap for the length of a request, so the task itself
 //! adds little to the statically allocated RAM.
 
@@ -93,6 +96,9 @@ fn note_schedule_error(d: &mut crate::device::Device, e: Error) {
 pub async fn task(stack: Stack<'static>, mut dev: Handle) {
     // When the schedule is next due (None = now).
     let mut fetch_due: Option<Instant> = None;
+    // Publish bodies not yet taken by the server, oldest first (at most MAX_QUEUED, ~300 B each).
+    let mut queue: alloc::collections::VecDeque<alloc::string::String> =
+        alloc::collections::VecDeque::new();
     loop {
         stack.wait_config_up().await;
         let (server, publish_path, schedule_path, key) = dev.with(|d| {
@@ -118,6 +124,7 @@ pub async fn task(stack: Stack<'static>, mut dev: Handle) {
             fetch_due = None;
         }
         if server.is_empty() {
+            queue.clear();
             Timer::after(Duration::from_millis(remote::PUBLISH_MS)).await;
             continue;
         }
@@ -196,8 +203,21 @@ pub async fn task(stack: Stack<'static>, mut dev: Handle) {
                 })
             };
             if let Some(body) = body {
-                let r = request(stack, &server, "POST", &publish_path, &key, Some(&body)).await;
-                let ok = matches!(r, Ok((200..=299, _)));
+                if queue.len() == remote::MAX_QUEUED {
+                    queue.pop_front();
+                    log::warn!("remote: queue full; oldest reading dropped");
+                }
+                queue.push_back(body);
+            }
+            // Oldest first; stop at the first that isn't taken, so a server that's down costs one
+            // timeout a minute and readings arrive in order.
+            while let Some(body) = queue.front() {
+                let r = request(stack, &server, "POST", &publish_path, &key, Some(body)).await;
+                let outcome = remote::outcome(r.as_ref().ok().map(|(status, _)| *status));
+                if outcome != remote::Outcome::Retry {
+                    queue.pop_front();
+                }
+                let ok = outcome == remote::Outcome::Sent;
                 dev.with(|d| {
                     if ok {
                         d.remote.publish_error = None;
@@ -209,8 +229,14 @@ pub async fn task(stack: Stack<'static>, mut dev: Handle) {
                         d.remote.publish_error = Some(e);
                     }
                     d.remote.published_ok = Some(ok);
+                    d.remote.queued = queue.len() as u8;
                 });
+                if outcome == remote::Outcome::Retry {
+                    break;
+                }
             }
+        } else {
+            queue.clear();
         }
         Timer::after(Duration::from_millis(remote::PUBLISH_MS)).await;
     }
