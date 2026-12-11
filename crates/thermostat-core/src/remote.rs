@@ -114,6 +114,34 @@ pub fn parse_server(s: &str) -> Option<([u8; 4], u16)> {
     parts.next().is_none().then_some((ip, port))
 }
 
+/// The home server, from the `server` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Server<'a> {
+    /// `a.b.c.d[:port]`.
+    Address([u8; 4], u16),
+    /// A name to look up by mDNS as `<name>.local` (given with or without `.local`), and the port.
+    Mdns(&'a str, u16),
+}
+
+/// Parse the `server` setting: `a.b.c.d[:port]` or `name[.local][:port]` (port 80 by default).
+pub fn parse_target(s: &str) -> Option<Server<'_>> {
+    if let Some((ip, port)) = parse_server(s) {
+        return Some(Server::Address(ip, port));
+    }
+    let (host, port) = match s.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p != 0)?),
+        None => (s, 80),
+    };
+    let name = host.strip_suffix(".local").unwrap_or(host);
+    let valid = !name.is_empty()
+        && name.len() <= 63
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !name.starts_with('-')
+        // A dotted-quad that isn't an address (e.g. 10.0.0.256) is a mistake, not a name.
+        && !name.bytes().all(|b| b.is_ascii_digit());
+    valid.then_some(Server::Mdns(name, port))
+}
+
 /// A request path: starts with `/`; letters, digits and `/-._~%?=+,;:@!$*()`
 /// only (nothing that needs HTML escaping, which keeps the settings page
 /// within its buffer).
@@ -487,6 +515,43 @@ mod tests {
             "10.0.0.1:0",
         ] {
             assert_eq!(parse_server(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn server_names() {
+        assert_eq!(
+            parse_target("192.168.88.158"),
+            Some(Server::Address([192, 168, 88, 158], 80))
+        );
+        assert_eq!(
+            parse_target("10.0.0.1:8080"),
+            Some(Server::Address([10, 0, 0, 1], 8080))
+        );
+        assert_eq!(
+            parse_target("thermodash.local"),
+            Some(Server::Mdns("thermodash", 80))
+        );
+        assert_eq!(
+            parse_target("thermodash"),
+            Some(Server::Mdns("thermodash", 80))
+        );
+        assert_eq!(
+            parse_target("my-server.local:8000"),
+            Some(Server::Mdns("my-server", 8000))
+        );
+        for bad in [
+            "",
+            ".local",
+            "bad name",
+            "-x",
+            "thermodash:",
+            "thermodash:0",
+            "a.b.local",
+            "10.0.0.256",
+            "server.example.com",
+        ] {
+            assert_eq!(parse_target(bad), None, "{bad}");
         }
     }
 

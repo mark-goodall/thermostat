@@ -222,13 +222,21 @@ pub async fn handle<S: Read + Write, P: Platform>(
         }
         (Method::Post, "/setup") => {
             let form = read_form(sock, &req, body_prefix, &mut page_buf[..MAX_FORM]).await?;
+            // The account is `admin` (the name HTTP Basic takes) unless a script names another.
             let user: Str32 = http::form_field(form, "user").unwrap_or_default();
             let pass: String<64> = http::form_field(form, "password").unwrap_or_default();
             let pass2: String<64> = http::form_field(form, "password2").unwrap_or_default();
-            if let Err(msg) = check_new_password(&pass, &pass2).and(check_username(&user)) {
+            let named = if user.is_empty() {
+                Ok(())
+            } else {
+                check_username(&user)
+            };
+            if let Err(msg) = check_new_password(&pass, &pass2).and(named) {
                 return page(sock, page_buf, "Setup", false, |w| setup_form(w, Some(msg))).await;
             }
-            s.admin_user = user;
+            if !user.is_empty() {
+                s.admin_user = user;
+            }
             s.admin_hash = Some(new_hash(p, &pass));
             if p.save_settings(&s).is_err() {
                 return error(sock, page_buf, 500, "could not save settings").await;
@@ -249,16 +257,17 @@ pub async fn handle<S: Read + Write, P: Platform>(
         }
         (Method::Post, "/login") => {
             let form = read_form(sock, &req, body_prefix, &mut page_buf[..MAX_FORM]).await?;
-            let user: Str32 = http::form_field(form, "user").unwrap_or_default();
+            // The password alone: there is one account. (A user name sent by an older form or
+            // script is ignored.)
             let pass: String<64> = http::form_field(form, "password").unwrap_or_default();
-            if check_credentials(&s, &user, &pass) {
+            if s.admin_hash.as_ref().is_some_and(|h| h.verify(&pass)) {
                 let token = new_session(p);
                 redirect(sock, page_buf, "/", Some(&token)).await
             } else {
                 let st = p.status();
                 page(sock, page_buf, "Login", false, |w| {
                     login_status(w, &s, &st)?;
-                    login_form(w, Some("Wrong user name or password"))
+                    login_form(w, Some("Wrong password"))
                 })
                 .await
             }
@@ -666,8 +675,11 @@ fn apply_settings<P: Platform>(
     if let Some(raw) = http::form_value(form, "server") {
         let server: Str32 = http::url_decode(raw).ok_or("Server address is too long.")?;
         let server = crate::settings::str32(server.trim());
-        if !server.is_empty() && crate::remote::parse_server(&server).is_none() {
-            return Err("Server address must be an IP address, optionally with :port.");
+        if !server.is_empty() && crate::remote::parse_target(&server).is_none() {
+            return Err(
+                "Server: an IP address or a name on the network (e.g. thermodash.local), \
+optionally with :port.",
+            );
         }
         s.server = server;
     }
@@ -772,9 +784,8 @@ async fn page<S: Write>(
 fn setup_form(w: &mut BufWriter<'_>, err: Option<&'static str>) -> core::fmt::Result {
     notice(w, err.map(Notice::Err))?;
     w.write_str(
-        "<p>Choose the administrator account for this device.</p><form method=post action=/setup>\
-<label>User name<input name=user value=admin required></label>\
-<label>Password<input type=password name=password minlength=8 required></label>\
+        "<p>Choose the administrator password for this device.</p><form method=post action=/setup>\
+<label>Password<input type=password name=password minlength=8 autocomplete=new-password required></label>\
 <label>Repeat password<input type=password name=password2 minlength=8 required></label>\
 <button>Save</button></form>",
     )
@@ -783,8 +794,9 @@ fn setup_form(w: &mut BufWriter<'_>, err: Option<&'static str>) -> core::fmt::Re
 fn login_form(w: &mut BufWriter<'_>, err: Option<&'static str>) -> core::fmt::Result {
     notice(w, err.map(Notice::Err))?;
     w.write_str(
-        "<form method=post action=/login><label>User name<input name=user required autofocus></label>\
-<label>Password<input type=password name=password required></label><button>Log in</button></form>",
+        "<form method=post action=/login>\
+<label>Password<input type=password name=password autocomplete=current-password required autofocus></label>\
+<button>Log in</button></form>",
     )
 }
 
@@ -1512,7 +1524,7 @@ while any zone requests heat, and the minimum on time applies to the heater as a
     write!(
         w,
         "<fieldset><legend>Home server</legend>\
-<label>Address (a.b.c.d[:port]; empty = off)<input name=server value=\"{}\" maxlength=32></label>\
+<label>Address (a.b.c.d or name.local, [:port]; empty = off)<input name=server value=\"{}\" maxlength=32></label>\
 <label>Publish path (POST each minute)<input name=publish_path value=\"{}\" maxlength=48></label>\
 <label>Schedule path (GET each 5 min)<input name=schedule_path value=\"{}\" maxlength=48></label>\
 <label>API key{}<input type=password name=api_key maxlength=64 autocomplete=new-password></label>{}</fieldset>",
@@ -2061,7 +2073,21 @@ mod tests {
         );
         assert!(r.text().contains("at least 8"));
         assert!(!p.settings.is_provisioned());
-        // Status API stays public.
+        assert!(!get(&mut p, "/setup", "").text().contains("name=user"));
+        // Without a user name the account is `admin`, the name HTTP Basic takes.
+        let r = post(
+            &mut p,
+            "/setup",
+            "",
+            b"password=secret123&password2=secret123",
+        );
+        assert_eq!(r.status, 303);
+        assert_eq!(p.settings.admin_user, "admin");
+    }
+
+    #[test]
+    fn status_api_is_public_before_setup() {
+        let mut p = Fake::default();
         let r = get(&mut p, "/api/status", "");
         assert!(r.text().contains("\"provisioned\":false"));
     }
@@ -2085,9 +2111,16 @@ mod tests {
             get(&mut p, "/", "session=00").header("Location"),
             Some("/login")
         );
-        let r = post(&mut p, "/login", "", b"user=admin&password=wrong");
-        assert!(r.text().contains("Wrong user name"));
-        let r = post(&mut p, "/login", "", b"user=admin&password=secret123");
+        let login = get(&mut p, "/login", "").text();
+        assert!(!login.contains("name=user") && login.contains("name=password"));
+        let r = post(&mut p, "/login", "", b"password=wrong");
+        assert!(r.text().contains("Wrong password"));
+        // An older form's user name is ignored: the password is what counts.
+        assert_eq!(
+            post(&mut p, "/login", "", b"user=anyone&password=secret123").status,
+            303
+        );
+        let r = post(&mut p, "/login", "", b"password=secret123");
         assert_eq!(r.status, 303);
         let c2 = r.session();
         assert!(
@@ -2575,7 +2608,8 @@ mod tests {
             .text()
         };
         for bad in [
-            "server=host.local",
+            "server=bad+name",
+            "server=host.example.com",
             "server=10.0.0.1%3A99999",
             "server=10.0.0.1&publish_path=publish",
             "server=10.0.0.1&publish_path=%2Fa+b",
@@ -2601,6 +2635,10 @@ mod tests {
         assert!(!html.contains("s3cret") && html.contains("API key — set; leave empty to keep"));
         assert!(save(&mut p, "server=192.168.88.10%3A8080&api_key=").contains("Saved"));
         assert_eq!(p.settings.api_key, "s3cret-key");
+        // A name on the network, found by mDNS.
+        assert!(save(&mut p, "server=thermodash.local&api_key=").contains("Saved"));
+        assert_eq!(p.settings.server, "thermodash.local");
+        assert!(save(&mut p, "server=192.168.88.10%3A8080&api_key=").contains("Saved"));
         let html = get(&mut p, "/", &cookie).text();
         assert!(
             html.contains("publish: waiting for NTP to set the clock<br>schedule: not fetched yet"),
@@ -2729,9 +2767,9 @@ mod tests {
             assert!(!html.contains(hidden), "{hidden} in {html}");
         }
         p.output_disabled = true;
-        let html = post(&mut p, "/login", "", b"user=admin&password=wrong").text();
+        let html = post(&mut p, "/login", "", b"password=wrong").text();
         assert!(
-            html.contains("Wrong user name or password")
+            html.contains("Wrong password")
                 && html.contains("<b>DISABLED</b>")
                 && !html.contains("Enable output"),
             "{html}"

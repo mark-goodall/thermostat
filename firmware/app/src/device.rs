@@ -64,6 +64,8 @@ pub struct Device {
     pub group: Group,
     /// Home server link: off windows (RAM only) and the last results.
     pub remote: thermostat_core::remote::State,
+    /// The home server's name (`server` setting `name[.local]`) as last looked up by mDNS.
+    pub server_lookup: crate::mdns::Lookup,
     pub boot: BootState,
     pub network: String<48>,
     pub reboot_requested: bool,
@@ -98,6 +100,7 @@ impl Device {
             clock: WallClock::new(),
             group: Group::new(),
             remote: Default::default(),
+            server_lookup: Default::default(),
             boot,
             network: String::try_from("starting").unwrap(),
             reboot_requested: false,

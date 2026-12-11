@@ -25,17 +25,59 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest reply read (head and body).
 const MAX_REPLY: usize = 4096;
 
+/// How long an address found by mDNS is used before it is looked up again (sooner when a
+/// connection to it fails).
+const LOOKUP_FOR: Duration = Duration::from_secs(10 * 60);
+/// How long to wait for an mDNS answer.
+const LOOKUP_WAIT: Duration = Duration::from_secs(3);
+
+/// The server's address and port: as set, or looked up by mDNS for a name.
+async fn server_address(dev: Handle, server: &str) -> Result<([u8; 4], u16), &'static str> {
+    let (name, port) = match remote::parse_target(server).ok_or("bad server address")? {
+        remote::Server::Address(ip, port) => return Ok((ip, port)),
+        remote::Server::Mdns(name, port) => (name, port),
+    };
+    let known = dev.with(|d| {
+        let l = &mut d.server_lookup;
+        if !l.name.eq_ignore_ascii_case(name) {
+            l.name = heapless::String::try_from(name).unwrap_or_default();
+            l.addr = None;
+        }
+        l.addr
+    });
+    if let Some((ip, at)) = known
+        && at.elapsed() < LOOKUP_FOR
+    {
+        return Ok((ip, port));
+    }
+    let asked = Instant::now();
+    crate::mdns::RESOLVE.signal(());
+    while asked.elapsed() < LOOKUP_WAIT {
+        Timer::after(Duration::from_millis(100)).await;
+        if let Some((ip, at)) = dev.with(|d| d.server_lookup.addr)
+            && at >= asked
+        {
+            return Ok((ip, port));
+        }
+    }
+    // No answer: an address heard before is still worth a try.
+    known
+        .map(|(ip, _)| (ip, port))
+        .ok_or("cannot find the server's name on the network")
+}
+
 /// One request; returns the status code and the reply (head included, see
 /// [`parse_reply`]) or a description of what went wrong.
 async fn request(
     stack: Stack<'static>,
+    dev: Handle,
     server: &str,
     method: &str,
     path: &str,
     key: &str,
     body: Option<&str>,
 ) -> Result<(u16, alloc::vec::Vec<u8>), &'static str> {
-    let (ip, port) = remote::parse_server(server).ok_or("bad server address")?;
+    let (ip, port) = server_address(dev, server).await?;
     let mut rx = vec![0u8; 1024];
     let mut tx = vec![0u8; 1024];
     let mut sock = TcpSocket::new(stack, &mut rx, &mut tx);
@@ -43,7 +85,11 @@ async fn request(
     let addr = embassy_net::Ipv4Address::new(ip[0], ip[1], ip[2], ip[3]);
     match with_timeout(TIMEOUT, sock.connect((addr, port))).await {
         Ok(Ok(())) => {}
-        _ => return Err("cannot connect"),
+        _ => {
+            // Maybe it moved (DHCP): look the name up afresh next time.
+            dev.with(|d| d.server_lookup.addr = None);
+            return Err("cannot connect");
+        }
     }
     let mut head = alloc::string::String::new();
     request_head(&mut head, method, path, server, key, body.map(str::len))
@@ -130,7 +176,7 @@ pub async fn task(stack: Stack<'static>, mut dev: Handle) {
         }
 
         if !schedule_path.is_empty() && fetch_due.is_none_or(|t| Instant::now() >= t) {
-            let r = request(stack, &server, "GET", &schedule_path, &key, None).await;
+            let r = request(stack, dev, &server, "GET", &schedule_path, &key, None).await;
             let parsed = match &r {
                 Ok((200, reply)) => {
                     let now = dev.with(|d| d.clock.unix_s(Instant::now().as_micros()));
@@ -212,7 +258,7 @@ pub async fn task(stack: Stack<'static>, mut dev: Handle) {
             // Oldest first; stop at the first that isn't taken, so a server that's down costs one
             // timeout a minute and readings arrive in order.
             while let Some(body) = queue.front() {
-                let r = request(stack, &server, "POST", &publish_path, &key, Some(body)).await;
+                let r = request(stack, dev, &server, "POST", &publish_path, &key, Some(body)).await;
                 let outcome = remote::outcome(r.as_ref().ok().map(|(status, _)| *status));
                 if outcome != remote::Outcome::Retry {
                     queue.pop_front();

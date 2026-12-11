@@ -1,7 +1,8 @@
 //! mDNS / DNS-SD (edge-mdns): the device answers as `<hostname>.local` and
 //! advertises `_http._tcp` / `_thermostat._tcp`; when it belongs to a heater
 //! group it also browses `_thermostat._tcp` to find the other zones (TXT
-//! `heater=<id>`).
+//! `heater=<id>`). When the home server is given by name it looks that up as
+//! `<name>.local` on request ([`RESOLVE`]).
 
 use core::net::{Ipv4Addr, Ipv6Addr};
 
@@ -21,7 +22,7 @@ use edge_mdns::{
 };
 use edge_nal::UdpSplit;
 use edge_nal_embassy::{Udp, UdpBuffers};
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::Stack;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
@@ -57,6 +58,39 @@ impl<T: HostAnswers> HostAnswers for WithoutAddress<T> {
 }
 
 const BROWSE_EVERY: Duration = Duration::from_secs(60);
+
+/// Asks the task to look up [`Lookup::name`] (`<name>.local`, an A query) at once.
+pub static RESOLVE: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
+
+/// The home server's name, when the `server` setting is one, and its address once an mDNS answer
+/// gave it.
+#[derive(Debug, Default)]
+pub struct Lookup {
+    /// Without `.local`; empty when nothing is to be looked up.
+    pub name: String<63>,
+    /// The address, and when it was heard.
+    pub addr: Option<([u8; 4], Instant)>,
+}
+
+/// A question for `<name>.local`.
+struct AddressQuery<'a>(&'a str);
+
+impl HostQuestions for AddressQuery<'_> {
+    fn visit<F, E>(&self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(HostQuestion) -> Result<(), E>,
+        E: From<MdnsError>,
+    {
+        f(Question::new(
+            NameSlice::new(&[self.0, "local"]),
+            Rtype::A,
+            Class::IN,
+        ))
+    }
+}
 
 /// PTR question for `_thermostat._tcp.local`.
 struct ThermostatQuery;
@@ -99,6 +133,27 @@ impl PeerAnswers for Discovery {
         T: IntoIterator<Item = Result<PeerAnswer<'a>, MdnsError>> + Clone + 'a,
         A: IntoIterator<Item = Result<PeerAnswer<'a>, MdnsError>> + Clone + 'a,
     {
+        // The home server's address, whoever asked (any A record for `<name>.local`).
+        let now_instant = Instant::now();
+        for rec in answers
+            .clone()
+            .into_iter()
+            .chain(additional.clone())
+            .flatten()
+        {
+            if let AllRecordData::A(a) = rec.data() {
+                let owner = name_of(rec.owner());
+                self.dev.with(|d| {
+                    let l = &mut d.server_lookup;
+                    let ours = owner
+                        .strip_suffix(".local")
+                        .is_some_and(|n| !l.name.is_empty() && n.eq_ignore_ascii_case(&l.name));
+                    if ours {
+                        l.addr = Some((a.addr().octets(), now_instant));
+                    }
+                });
+            }
+        }
         if self.heater.is_empty() {
             return Ok(());
         }
@@ -245,13 +300,25 @@ pub async fn task(stack: Stack<'static>, dev: Handle) {
         };
         let browse = async {
             Timer::after(Duration::from_secs(2)).await;
+            let mut next_browse = Instant::now();
             loop {
-                if !heater_id.is_empty()
-                    && let Err(e) = mdns.query(|buf| ThermostatQuery.query(0, buf)).await
-                {
-                    log::warn!("mdns: query failed: {e:?}");
+                if Instant::now() >= next_browse {
+                    next_browse = Instant::now() + BROWSE_EVERY;
+                    if !heater_id.is_empty()
+                        && let Err(e) = mdns.query(|buf| ThermostatQuery.query(0, buf)).await
+                    {
+                        log::warn!("mdns: query failed: {e:?}");
+                    }
                 }
-                Timer::after(BROWSE_EVERY).await;
+                // Until the next browse, or a lookup of the home server's name.
+                if let Either::Second(()) = select(Timer::at(next_browse), RESOLVE.wait()).await {
+                    let name = dev.with(|d| d.server_lookup.name.clone());
+                    if !name.is_empty()
+                        && let Err(e) = mdns.query(|buf| AddressQuery(&name).query(0, buf)).await
+                    {
+                        log::warn!("mdns: lookup of {name}.local failed: {e:?}");
+                    }
+                }
             }
         };
         let discovery = Discovery {
