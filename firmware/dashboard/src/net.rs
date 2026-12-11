@@ -80,6 +80,11 @@ pub async fn start(
             let iface = Interface::station();
             let mut dhcp = embassy_net::DhcpConfig::default();
             dhcp.hostname = heapless::String::try_from(hostname.as_str()).ok();
+            // A second DHCP server on the LAN (192.168.88.2) NAKs every request meant for the
+            // router, and smoltcp took each NAK, dropping the lease a moment after the ACK: the
+            // dashboard re-requested its address many times a second and was unreachable. A
+            // client that gets no answer retries anyway, so NAKs are not needed.
+            dhcp.ignore_naks = true;
             let (stack, runner) =
                 embassy_net::new(iface, embassy_net::Config::dhcpv4(dhcp), resources(), seed);
             spawner.spawn(net_task(runner).unwrap());
