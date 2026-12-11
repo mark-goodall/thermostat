@@ -27,6 +27,7 @@ mod web;
 use core::cell::RefCell;
 
 use dashboard_core::settings::{self, Settings};
+use dashboard_core::view::UpdateProgress;
 use dashboard_ui::slint::ComponentHandle;
 use embassy_boot_esp::partition::{self, BootPartitions};
 use embassy_embedded_hal::flash::partition::BlockingPartition;
@@ -212,6 +213,18 @@ async fn main(spawner: Spawner) -> ! {
         if ui.get_wifi_bars() != bars {
             ui.set_wifi_bars(bars);
         }
+        // A firmware update covers the screen, lit, until it restarts (the frame drawn last stays
+        // on the panel while the bootloader swaps the update in).
+        let update = dev.with(|d| d.update_progress());
+        let (percent, installing) = match update {
+            Some(UpdateProgress::Receiving(p)) => (p as i32, false),
+            Some(UpdateProgress::Installing) => (100, true),
+            None => (-1, false),
+        };
+        if ui.get_update_percent() != percent || ui.get_update_installing() != installing {
+            ui.set_update_percent(percent);
+            ui.set_update_installing(installing);
+        }
         dashboard_ui::slint::platform::update_timers_and_animations();
         // Read the touch controller when TP_INT has fired, and while a finger is down (its release
         // only shows as empty reads); otherwise leave the I2C bus alone.
@@ -237,12 +250,13 @@ async fn main(spawner: Spawner) -> ! {
             }
             shown_dark = Some(dark_shown);
         }
-        let lit = dashboard_core::screen::lit(
-            mode,
-            clock::minute_of_day(),
-            Instant::now().as_millis(),
-            screen.last_touch_ms(),
-        );
+        let lit = update.is_some()
+            || dashboard_core::screen::lit(
+                mode,
+                clock::minute_of_day(),
+                Instant::now().as_millis(),
+                screen.last_touch_ms(),
+            );
         if screen.lit() && !lit {
             // Back to the dials, for whoever wakes it next.
             ui.set_plot_zone(-1);

@@ -344,9 +344,16 @@ A touch display that shows a thermostat's zones and boosts them: a Guition JC324
   `dashboard-XXXX` at http://192.168.4.1/ when no WiFi is configured.
 - **Updates:** the same bootloader (embassy-boot-esp, ESP32-S3 support), image format and
   `xtask http-ota`; images carry `@dashboard` and the ESP32-S3 chip id, so neither device accepts
-  the other's. The swap covers only the new image (about 1.6 MB, a quarter of the 6 MiB slot);
-  with the whole-slot bootloader it took about 4.5 minutes. The bootloader is only updated over
+  the other's. The swap covers only the new image: measured, 1,620 KiB of the 6 MiB slot in
+  69 s (the whole-slot bootloader took about 4.5 minutes). The bootloader is only updated over
   USB (`xtask flash`).
+- **Update screen:** while an image uploads the screen shows "Updating firmware" with a bar;
+  once it is staged, "Installing update" with an empty bar down the left edge, which the
+  bootloader fills as it swaps the image in (backlight on, SPI2 through the ESP32-S3 PAC:
+  `embassy-boot-esp`'s `panel` and `progress` modules). The panel only takes pixels from its
+  native first row, which is the landscape left edge, so that is where the bar can be redrawn
+  cheaply (24 rows, about 2 ms a redraw). The screen uses fixed colours so the bootloader's
+  match.
 
 ```sh
 cargo xtask build --release --board dashboard          # -> target/images/dashboard/

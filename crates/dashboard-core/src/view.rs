@@ -45,6 +45,15 @@ pub enum Failure {
     NoReadings,
 }
 
+/// A firmware update, as the screen shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateProgress {
+    /// Being uploaded: percent received.
+    Receiving(u8),
+    /// Staged; restarting so the bootloader swaps it in (it fills the bar at the left edge).
+    Installing,
+}
+
 /// The WiFi icon's bars, 0 to 4, for a signal in dBm; -1 when not connected.
 pub fn wifi_bars(rssi: Option<i32>) -> i32 {
     match rssi {

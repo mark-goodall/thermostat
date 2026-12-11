@@ -3,7 +3,7 @@
 //! ```text
 //! dashboard-desktop --thermostat HOST[:PORT] [--password PW] [--interval SECS] [--png FILE]
 //!     [--status-file F] [--history LOG.PB]... [--record LOG.PB] [--plot ZONE [--day]] [--humidity]
-//!     [--rssi DBM]
+//!     [--rssi DBM] [--update PERCENT|installing]
 //!     [--dark]
 //! ```
 //!
@@ -18,7 +18,7 @@
 //! `--plot ZONE` opens that zone's plot (0 is the first), as tapping its dial does; `--day` shows
 //! its last 24 hours rather than 2. `--humidity` opens the humidity plot, as its button does.
 //! `--rssi DBM` shows that WiFi signal (the PC's own isn't read; without it the icon shows the
-//! WiFi as connected at full strength). `--dark`
+//! WiFi as connected at full strength). `--update` shows the firmware update screen. `--dark`
 //! uses the dark colours (the dashboard's "Dark mode" setting).
 
 use std::io::{Read, Write};
@@ -51,6 +51,8 @@ struct Args {
     humidity: bool,
     /// None: not connected.
     rssi: Option<i32>,
+    /// The firmware update overlay: percent received, or -2 for installing.
+    update: Option<i32>,
     dark: bool,
 }
 
@@ -61,6 +63,7 @@ fn parse_args() -> Result<Args, String> {
     let (mut history, mut record, mut plot, mut day, mut humidity, mut dark) =
         (Vec::new(), None, None, false, false, false);
     let mut rssi = Some(-40);
+    let mut update = None;
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
@@ -78,6 +81,15 @@ fn parse_args() -> Result<Args, String> {
             "--plot" => plot = Some(value()?.parse().map_err(|_| "--plot needs a zone number")?),
             "--day" => day = true,
             "--humidity" => humidity = true,
+            "--update" => {
+                update = match value()?.as_str() {
+                    "installing" => Some(-2),
+                    v => Some(
+                        v.parse()
+                            .map_err(|_| "--update needs a percent or installing")?,
+                    ),
+                }
+            }
             "--rssi" => {
                 rssi = match value()?.as_str() {
                     "none" => None,
@@ -103,6 +115,7 @@ fn parse_args() -> Result<Args, String> {
         day,
         humidity,
         rssi,
+        update,
         dark,
     })
 }
@@ -247,6 +260,11 @@ fn render_png(args: &Args, path: &str) -> Result<(), String> {
     ui.set_plot_day(args.day);
     ui.set_humidity_open(args.humidity);
     ui.set_wifi_bars(dashboard_core::view::wifi_bars(args.rssi));
+    match args.update {
+        Some(-2) => ui.set_update_installing(true),
+        Some(p) => ui.set_update_percent(p),
+        None => {}
+    }
     ui.set_dark(args.dark);
     ui.show().map_err(|e| e.to_string())?;
 

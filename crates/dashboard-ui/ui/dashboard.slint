@@ -388,6 +388,72 @@ component WifiIcon inherits Rectangle {
     }
 }
 
+// A firmware update: receiving it (`percent` 0-100), then restarting to install it. While the
+// bootloader swaps the update in, this last frame stays on the panel and the bootloader fills the
+// bar at the left edge (embassy-boot-esp's panel module): the panel only takes pixels from its
+// native first row, which in landscape is the left edge, so the bar runs up that edge. The
+// colours are fixed, whatever the theme, because the bootloader draws in the same ones.
+component UpdateScreen inherits Rectangle {
+    in property <int> percent;
+    in property <bool> installing;
+    background: #000000;
+
+    // Taps do nothing while an update is under way.
+    TouchArea { }
+
+    Text {
+        x: 0px;
+        y: 90px;
+        width: root.width;
+        horizontal-alignment: center;
+        font-size: 24px;
+        color: #FFFFFF;
+        text: root.installing ? "Installing update" : "Updating firmware";
+    }
+
+    Text {
+        x: 0px;
+        y: 135px;
+        width: root.width;
+        horizontal-alignment: center;
+        font-size: 16px;
+        color: #FFFFFF;
+        text: root.installing ? "The bar on the left fills as it installs" : "Receiving: \{root.percent} %";
+    }
+
+    if !root.installing: Rectangle {
+        x: 40px;
+        y: 180px;
+        width: 400px;
+        height: 20px;
+        background: #3A3A3A;
+        Rectangle {
+            x: 0px;
+            width: parent.width * root.percent / 100;
+            background: #FF5C00;
+        }
+    }
+
+    // The bootloader's bar, empty: native rows 4-19, columns 8-311 (landscape x 4-19, y 8-311).
+    if root.installing: Rectangle {
+        x: 4px;
+        y: 8px;
+        width: 16px;
+        height: 304px;
+        background: #3A3A3A;
+    }
+
+    Text {
+        x: 0px;
+        y: 230px;
+        width: root.width;
+        horizontal-alignment: center;
+        font-size: 14px;
+        color: #808080;
+        text: "Please leave the dashboard plugged in";
+    }
+}
+
 // A zone's humidity over the last day, as SVG path commands in plot-area pixels.
 export struct HumidityLine {
     name: string,
@@ -547,6 +613,9 @@ export component AppWindow inherits Window {
     in-out property <bool> humidity-open: false;
     // The WiFi signal's bars, 0-4, or -1 when not connected (dashboard-core's view::wifi_bars).
     in property <int> wifi-bars: -1;
+    // A firmware update being received (percent, 0-100; -1 when none), or being installed.
+    in property <int> update-percent: -1;
+    in property <bool> update-installing: false;
     // Dark colours (the dashboard's "Dark mode" setting).
     in property <bool> dark: false;
     // The palette actually in use. It follows `dark` through the `changed` callback below, which
@@ -650,5 +719,13 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
+
+    // Last, so it covers everything else.
+    if root.update-percent >= 0 || root.update-installing: UpdateScreen {
+        width: 100%;
+        height: 100%;
+        percent: max(root.update-percent, 0);
+        installing: root.update-installing;
     }
 }

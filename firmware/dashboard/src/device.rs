@@ -9,6 +9,7 @@ use dashboard_core::publish::Published;
 use dashboard_core::settings::Settings;
 use dashboard_core::status::Status;
 use dashboard_core::view::Failure;
+use dashboard_core::view::UpdateProgress;
 use dashboard_core::web::{DeviceStatus, Discovered, Platform};
 use embassy_boot_esp::updater::{BootStatus, UpdateError, Updater};
 use embassy_embedded_hal::flash::partition::BlockingPartition;
@@ -49,6 +50,11 @@ pub struct Device {
     updater: Updater<'static, NoopRawMutex, FlashStorage<'static>>,
     pub boot: BootState,
     ota_activity: Option<Instant>,
+    /// The update being received (bytes in all, bytes so far; 0 in all when none), and whether
+    /// one has been staged, for the screen.
+    update_len: u32,
+    update_done: u32,
+    update_staged: bool,
     pub network: String<48>,
     /// The WiFi signal in dBm, read every 10 s while connected.
     pub rssi: Option<i32>,
@@ -98,6 +104,9 @@ impl Device {
             updater,
             boot,
             ota_activity: None,
+            update_len: 0,
+            update_done: 0,
+            update_staged: false,
             network: String::try_from("starting").unwrap(),
             rssi: None,
             shown: None,
@@ -126,6 +135,23 @@ impl Device {
             self.boot = BootState::Booted;
         }
         Ok(())
+    }
+
+    /// What the screen shows of a firmware update: receiving it (until it goes quiet for
+    /// [`OTA_IDLE_TIMEOUT`]), or restarting to install it.
+    pub fn update_progress(&self) -> Option<UpdateProgress> {
+        if self.update_staged && self.reboot_requested {
+            return Some(UpdateProgress::Installing);
+        }
+        let receiving = self.update_len > 0
+            && self
+                .ota_activity
+                .is_some_and(|t| t.elapsed() < OTA_IDLE_TIMEOUT);
+        receiving.then(|| {
+            UpdateProgress::Receiving(
+                (self.update_done as u64 * 100 / self.update_len as u64).min(100) as u8,
+            )
+        })
     }
 
     /// The access point's signal (dBm), `None` while not connected; the screen is woken only when
@@ -238,6 +264,8 @@ impl Ota for Handle {
             }
             d.updater.begin(len).map_err(ota_error)?;
             d.ota_activity = Some(Instant::now());
+            (d.update_len, d.update_done, d.update_staged) = (len, 0, false);
+            SCREEN_WAKE.signal(());
             log::info!("update started ({len} bytes)");
             Ok(())
         })
@@ -246,13 +274,21 @@ impl Ota for Handle {
     fn ota_write(&mut self, offset: u32, data: &[u8]) -> Result<(), OtaError> {
         self.with(|d| {
             d.ota_activity = Some(Instant::now());
-            d.updater.write(offset, data).map_err(ota_error)
+            d.updater.write(offset, data).map_err(ota_error)?;
+            let before = d.update_progress();
+            d.update_done = offset + data.len() as u32;
+            if d.update_progress() != before {
+                SCREEN_WAKE.signal(());
+            }
+            Ok(())
         })
     }
 
     fn ota_finish(&mut self) -> Result<String<32>, OtaError> {
         self.with(|d| {
             d.ota_activity = None;
+            d.update_len = 0; // the receiving part is over, whatever the result
+            SCREEN_WAKE.signal(());
             let header = d
                 .updater
                 .finish_checked(|h| {
@@ -273,6 +309,7 @@ impl Ota for Handle {
                 "update {} staged; swapped in on next boot",
                 header.version_str()
             );
+            d.update_staged = true;
             let mut v = String::new();
             let _ = v.push_str(header.version_str());
             Ok(v)
@@ -282,6 +319,8 @@ impl Ota for Handle {
     fn ota_abort(&mut self) {
         self.with(|d| {
             d.ota_activity = None;
+            d.update_len = 0;
+            SCREEN_WAKE.signal(());
             d.updater.abort();
         })
     }
