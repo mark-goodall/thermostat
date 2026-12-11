@@ -232,6 +232,46 @@ impl Log {
         history
     }
 
+    /// The log files and their sizes, by name (so by date).
+    pub fn files(&mut self) -> Vec<(String<12>, u32)> {
+        let mut files = Vec::new();
+        let listed = self.volumes.iterate_dir(self.dir, |e| {
+            if !e.attributes.is_directory() && !e.attributes.is_volume() {
+                let mut name = String::new();
+                let _ = write!(name, "{}", e.name);
+                files.push((name, e.size));
+            }
+            core::ops::ControlFlow::Continue(())
+        });
+        if let Err(e) = listed {
+            log::warn!("sd: listing {}: {e:?}", history::DIR);
+        }
+        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+
+    /// Up to `buf.len()` bytes of log file `name` from `offset`; 0 at the end.
+    pub fn read_at(&mut self, name: &str, offset: u32, buf: &mut [u8]) -> Result<usize, SdError> {
+        let file = self
+            .volumes
+            .open_file_in_dir(self.dir, name, Mode::ReadOnly)?;
+        let result = (|| -> Result<usize, SdError> {
+            self.volumes.file_seek_from_start(file, offset)?;
+            let mut at = 0;
+            while at < buf.len() {
+                match self.volumes.read(file, &mut buf[at..])? {
+                    0 => break,
+                    n => at += n,
+                }
+            }
+            Ok(at)
+        })();
+        let closed = self.volumes.close_file(file);
+        let n = result?;
+        closed?;
+        Ok(n)
+    }
+
     fn read_file(&mut self, name: &str) -> Result<Vec<u8>, SdError> {
         let file = self
             .volumes

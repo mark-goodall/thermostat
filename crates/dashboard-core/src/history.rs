@@ -380,6 +380,12 @@ impl MessageDecode for Sample {
     }
 }
 
+/// Whether `name` is a log file's name, `YYYYMMDD.PB`.
+pub fn is_log_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 11 && b[..8].iter().all(u8::is_ascii_digit) && &b[8..] == b".PB"
+}
+
 /// The log file for a local date, `YYYYMMDD.PB` (an 8.3 name).
 pub fn file_name((year, month, day): (i32, u32, u32)) -> String<12> {
     let mut s = String::new();

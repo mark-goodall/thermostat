@@ -405,4 +405,17 @@ impl Platform for Handle {
     fn with_history<R>(&self, f: impl FnOnce(&History) -> R) -> R {
         self.with(|d| f(&d.history))
     }
+
+    fn log_files(&mut self) -> alloc::vec::Vec<(String<12>, u32)> {
+        self.with(|d| d.log.as_mut().map(|l| l.files()).unwrap_or_default())
+    }
+
+    fn log_read(&mut self, name: &str, offset: u32, buf: &mut [u8]) -> Option<usize> {
+        self.with(|d| {
+            let log = d.log.as_mut()?;
+            log.read_at(name, offset, buf)
+                .map_err(|e| log::warn!("sd: reading {name}: {e:?}"))
+                .ok()
+        })
+    }
 }

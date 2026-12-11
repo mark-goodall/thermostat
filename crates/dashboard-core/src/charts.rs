@@ -103,8 +103,80 @@ pub fn history_page(out: &mut String, history: &History) -> core::fmt::Result {
         }
         out.write_str("</p>")?;
     }
-    Ok(())
+
+    // The last 7 days, drawn in the browser from the card's log files (see WEEK_JS).
+    let (y, m, d) = latest.time.local_date();
+    write!(
+        out,
+        "<h2>Last 7 days</h2><div id=week data-end=\"{y:04}{m:02}{d:02}\"><p>Loading the log \
+files…</p></div><script>{WEEK_JS}</script>"
+    )
 }
+
+/// Fetches the last 8 days' `/log/YYYYMMDD.PB` files one at a time (the dashboard serves two
+/// connections; the thermostat needs one), decodes the length-delimited `Sample`s
+/// (`history.proto`) and draws the same charts as above over 7 days: per zone, then humidity.
+const WEEK_JS: &str = r#"(async()=>{
+const el=document.getElementById('week'),E=el.dataset.end,W=860,H=220,L=44,T=8,B=22,GAP=600,SPAN=7*86400;
+const DAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],ZC=['#1f77b4','#ff7f0e','#2ca02c','#9467bd'];
+function decode(b,out){let i=0;
+ const v=()=>{let n=0,s=1,c;do{c=b[i++];if(c===undefined)throw 0;n+=(c&127)*s;s*=128}while(c&128);return n};
+ const zz=n=>n%2?-(n+1)/2:n/2;
+ try{while(i<b.length){const e=v()+i;if(e>b.length)break;const s={t:0,o:0,z:[],x:false};
+  while(i<e){const k=v(),f=Math.floor(k/8),w=k&7;
+   if(w===0){const n=v();if(f===1)s.t=n;else if(f===2)s.o=zz(n);else if(f===4)s.x=!!n}
+   else if(w===2){const ze=v()+i;
+    if(f===3){const q={};while(i<ze){const k2=v(),f2=Math.floor(k2/8),w2=k2&7;
+     if(w2===0){const n=v();if(f2===1)q.t=zz(n)/100;else if(f2===2)q.s=zz(n)/100;else if(f2===3)q.h=!!n;else if(f2===4)q.rh=zz(n)/100}
+     else if(w2===2){const l=v();if(f2===5)q.n=new TextDecoder().decode(b.subarray(i,i+l));i+=l}else throw 0}
+     s.z.push(q)}
+    i=ze}else throw 0}
+  out.push(s)}}catch(e){}}
+const files=[];
+for(let k=7;k>=0;k--){const t=new Date(Date.UTC(+E.slice(0,4),+E.slice(4,6)-1,+E.slice(6,8)-k));
+ files.push(t.toISOString().slice(0,10).replace(/-/g,'')+'.PB')}
+const p=el.querySelector('p');let S=[];
+for(let k=0;k<files.length;k++){p.textContent=`Loading ${files[k]} (${k+1} of ${files.length})…`;
+ try{const r=await fetch('/log/'+files[k]);if(r.ok)decode(new Uint8Array(await r.arrayBuffer()),S)}catch(e){}}
+S.sort((a,b)=>a.t-b.t);S=S.filter((s,k)=>k===0||s.t>S[k-1].t);
+if(!S.length){p.textContent='No log files for these days.';return}
+const last=S[S.length-1],t1=last.t,t0=t1-SPAN,off=last.o*60;S=S.filter(s=>s.t>=t0);
+const X=t=>((t-t0)/SPAN*W).toFixed(1),Yc=c=>((35-Math.min(35,Math.max(10,c)))/25*H).toFixed(1),
+ Yh=h=>((100-Math.min(100,Math.max(0,h)))/100*H).toFixed(1);
+function grid(min,max,step,unit){let g=`<svg class=chart viewBox="0 0 ${L+W+8} ${T+H+B}">`;
+ for(let v=min;v<=max;v+=step){const y=T+(max-v)/(max-min)*H;
+  g+=`<line x1=${L} x2=${L+W} y1=${y} y2=${y} stroke=#ddd /><text x=${L-5} y=${y+4} text-anchor=end>${v}${unit}</text>`}
+ for(let d=Math.ceil((t0+off)/86400)*86400;d<=t1+off;d+=86400){const x=L+ +X(d-off),dt=new Date(d*1000);
+  g+=`<line x1=${x} x2=${x} y1=${T} y2=${T+H} stroke=#eee /><text x=${x} y=${T+H+16} text-anchor=middle>${DAYS[dt.getUTCDay()]} ${dt.getUTCDate()}</text>`}
+ return g+`<g transform="translate(${L} ${T})">`}
+function line(get,Y){let d='',prev=null,lx=-1;
+ for(const s of S){const v=get(s);if(v===undefined){prev=null;continue}
+  const x=+X(s.t);if(prev!==null&&s.t-prev<=GAP){if(x-lx>=0.5){d+=`L${x} ${Y(v)}`;lx=x}}else{d+=`M${x} ${Y(v)}`;lx=x}prev=s.t}
+ return d}
+function step(get,Y){let d='',prev=null,py=null;
+ const end=()=>{if(prev!==null)d+=`H${X(prev)}`;prev=null};
+ for(const s of S){const v=get(s);if(v===undefined){end();continue}const x=X(s.t),y=Y(v);
+  if(prev!==null&&s.t-prev<=GAP){if(y!==py)d+=`H${x}V${y}`}else{end();d+=`M${x} ${y}`}prev=s.t;py=y}
+ end();return d}
+function shade(on){let d='',run=null,prev=null;
+ const close=e=>{const a=+X(run),b=+X(e);if(b>a)d+=`M${a} 0H${b}V${H}H${a}Z`;run=null};
+ for(const s of S){if(run!==null&&s.t-prev>GAP)close(prev+GAP);const o=on(s);
+  if(o&&run===null)run=s.t;else if(!o&&run!==null)close(s.t);prev=s.t}
+ if(run!==null)close(t1);return d}
+const esc=t=>t.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]);
+const zones=last.z.length,key=document.querySelector('p.key');let html='';
+for(let k=0;k<zones;k++){const name=esc(last.z[k].n||`Zone ${k+1}`),z=s=>s.z[k]||{};
+ html+=`<h3>${name}</h3>`+grid(10,35,5,'°')
+ +`<path d="${shade(s=>s.x)}" fill=#b22222 fill-opacity=.35 />`
+ +`<path d="${shade(s=>!!z(s).h)}" fill=#ff7f0e fill-opacity=.25 />`
+ +`<path d="${step(s=>z(s).s,Yc)}" fill=none stroke=#d62728 stroke-width=1.2 stroke-dasharray="6 4" />`
+ +`<path d="${line(s=>z(s).t,Yc)}" fill=none stroke=#1f77b4 stroke-width=1.6 /></g></svg>`
+ +(key?key.outerHTML:'')}
+const rh=[...Array(zones).keys()].filter(k=>S.some(s=>(s.z[k]||{}).rh!==undefined));
+if(rh.length){html+='<h3>Humidity</h3>'+grid(0,100,20,'%');
+ for(const k of rh)html+=`<path d="${line(s=>(s.z[k]||{}).rh,Yh)}" fill=none stroke=${ZC[k%4]} stroke-width=1.6 />`;
+ html+='</g></svg><p class=key>'+rh.map(k=>`<span><i style="background:${ZC[k%4]}"></i>${esc(last.z[k].n||'Zone')}</span>`).join('')+'</p>'}
+el.innerHTML=html})();"#;
 
 /// Opens a chart: the SVG, grid lines with labels for the scale (min, max, step, unit), the time
 /// ticks, then a group translated to the plot area, left open for the paths.
@@ -190,11 +262,16 @@ mod tests {
         history_page(&mut page, &h).unwrap();
         assert!(page.starts_with("<p>Last 24 hours, to 09:59"));
         assert!(page.contains("<h2>Upstairs</h2>") && page.contains("<h2>Down&lt;stairs&gt;</h2>"));
-        assert_eq!(page.matches("<svg").count(), 3); // two zones and humidity
+        let drawn = page.split("<script>").next().unwrap();
+        assert_eq!(drawn.matches("<svg").count(), 3); // two zones and humidity
+        // The week is drawn in the browser from the files up to the latest reading's day.
+        assert!(page.contains("<div id=week data-end=\"20261211\">"));
+        assert!(page.trim_end().ends_with("</script>"));
         assert_eq!(page.matches("fill=\"#b22222\"").count(), 2); // disabled, each zone
         assert!(page.contains(">35°</text>") && page.contains(">100%</text>"));
         // Only Upstairs has humidity.
-        let humidity = &page[page.find("<h2>Humidity</h2>").unwrap()..];
+        let humidity = &drawn[drawn.find("<h2>Humidity</h2>").unwrap()..];
+        let humidity = &humidity[..humidity.find("<h2>Last 7 days</h2>").unwrap()];
         assert_eq!(humidity.matches("<path").count(), 1);
         assert!(humidity.contains("Upstairs") && !humidity.contains("Down"));
     }

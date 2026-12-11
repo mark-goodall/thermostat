@@ -348,8 +348,13 @@ A touch display that shows a thermostat's zones and boosts them: a Guition JC324
 - **History page (`/`, no login):** like thermostat-backend's: each zone's last 24 hours
   (temperature, dashed setpoint, output on shaded, output disabled in darker red, 10-35 °C), then
   every zone's humidity (0-100 % RH), drawn as SVG from the day the screen plots (about 47 KB,
-  0.6 s). The last 7 days, which the backend also shows, are not there yet: they would be read
-  from the SD card on each visit.
+  0.6 s). Below them the last 7 days are drawn in the browser: a script on the page fetches the
+  last 8 days' log files from the card one at a time (the dashboard serves two connections),
+  decodes the protobuf by hand (no libraries, no internet needed) and draws the same charts.
+  Measured: 5.8 s on a first visit (about 75 KB a day), 1.2 s once past days are cached.
+- **SD card page (`/log/`, no login):** the card's log files, newest first, each a download
+  (`/log/YYYYMMDD.PB`), streamed from the card 2 KB at a time. Past days may be cached for a day;
+  today's file isn't cached.
 - **Web UI:** as the thermostat's: first-boot setup of the admin password (user `admin`), login
   (password only), status (`/status`), settings (name, WiFi, thermostat, passwords, publish key,
   time zone), power-downs, firmware upload, `/api/status`. Setup access point

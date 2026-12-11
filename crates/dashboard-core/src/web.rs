@@ -5,6 +5,7 @@
 //! | `GET/POST /setup` | – (first boot only) | choose the admin password |
 //! | `GET/POST /login`, `POST /logout` | – | session login |
 //! | `GET /` | – | history: each zone's last day plotted, and humidity (see [`crate::charts`]) |
+//! | `GET /log/`, `GET /log/YYYYMMDD.PB` | – | the SD card's log: an index, and each file |
 //! | `GET /status` | yes | status: network, thermostat, zones |
 //! | `GET/POST /settings` | yes | name, WiFi, thermostat, passwords |
 //! | `GET /update` | yes | firmware upload page |
@@ -33,7 +34,7 @@ use thermostat_core::webkit::{
 extern crate alloc;
 
 use crate::charts;
-use crate::history::{History, Stamp};
+use crate::history::{self, History, Stamp};
 use crate::powerdown::{self, PowerDown};
 use crate::publish::{self, Published};
 use crate::screen::{self, ScreenMode};
@@ -102,6 +103,11 @@ pub trait Platform: Ota {
     fn now(&self) -> Option<Stamp>;
     /// The last day of readings, for the history page.
     fn with_history<R>(&self, f: impl FnOnce(&History) -> R) -> R;
+    /// The SD card's log files and their sizes, by name; empty without a card.
+    fn log_files(&mut self) -> alloc::vec::Vec<(String<12>, u32)>;
+    /// Up to `buf.len()` bytes of log file `name` from `offset` (0 at its end); `None` if it can't
+    /// be read.
+    fn log_read(&mut self, name: &str, offset: u32, buf: &mut [u8]) -> Option<usize>;
 }
 
 /// Serve one request on `sock`. `buf` must be [`BUF_LEN`] bytes.
@@ -192,12 +198,35 @@ pub async fn handle<S: Read + Write, P: Platform>(
         (Method::Get, "/") => {
             let mut body = alloc::string::String::new();
             let _ = p.with_history(|h| charts::history_page(&mut body, h));
-            let nav = if authed {
-                NAV
-            } else {
-                "<nav><a href=/login>Log in</a></nav>"
-            };
+            let nav = if authed { NAV } else { PUBLIC_NAV };
             send_page(sock, page_buf, "History", nav, &body).await
+        }
+        // The SD card's log, public as the history page is: an index, and each file.
+        (Method::Get, "/log") => redirect(sock, page_buf, "/log/", None).await,
+        (Method::Get, "/log/") => {
+            let files = p.log_files();
+            let card = p.status().sd;
+            let mut body = alloc::string::String::new();
+            let _ = log_index(&mut body, &files, &card);
+            let nav = if authed { NAV } else { PUBLIC_NAV };
+            send_page(sock, page_buf, "SD card", nav, &body).await
+        }
+        (Method::Get, path) if path.starts_with("/log/") => {
+            let name = &path["/log/".len()..];
+            let files = p.log_files();
+            let found = history::is_log_name(name)
+                .then(|| files.iter().find(|(n, _)| n.as_str() == name))
+                .flatten();
+            let Some(&(_, size)) = found else {
+                return error(sock, page_buf, 404, "no such log file").await;
+            };
+            // Past days don't change; today's (the newest) grows each minute.
+            let newest = files
+                .iter()
+                .rev()
+                .find(|(n, _)| history::is_log_name(n))
+                .is_some_and(|(n, _)| n.as_str() == name);
+            send_log_file(sock, p, page_buf, name, size, newest).await
         }
         (Method::Get, "/login") => {
             frame(sock, page_buf, "Login", false, |w| login_form(w, None)).await
@@ -385,9 +414,82 @@ async fn frame<S: Write>(
     webkit::page(sock, buf, "Dashboard", nav.then_some(NAV), title, content).await
 }
 
-const NAV: &str = "<nav><a href=/>History</a><a href=/status>Status</a>\
+const NAV: &str = "<nav><a href=/>History</a><a href=/log/>SD card</a><a href=/status>Status</a>\
 <a href=/power-down>Power-downs</a><a href=/settings>Settings</a><a href=/update>Firmware</a>\
 <form method=post action=/logout><button>Log out</button></form></nav>";
+/// For the public pages without a login.
+const PUBLIC_NAV: &str = "<nav><a href=/>History</a><a href=/log/>SD card</a>\
+<a href=/login>Log in</a></nav>";
+
+/// The SD card's log files, newest first, each a download link.
+fn log_index(
+    out: &mut alloc::string::String,
+    files: &[(String<12>, u32)],
+    card: &str,
+) -> core::fmt::Result {
+    write!(
+        out,
+        "<p>{}. One file a day, <code>LOG/YYYYMMDD.PB</code>: length-delimited protobuf \
+<code>Sample</code>s (schema: <code>crates/dashboard-core/history.proto</code>).</p>",
+        Escape(card)
+    )?;
+    let logs: alloc::vec::Vec<_> = files
+        .iter()
+        .filter(|(n, _)| history::is_log_name(n))
+        .rev()
+        .collect();
+    if logs.is_empty() {
+        return out.write_str("<p>No log files.</p>");
+    }
+    out.write_str("<table><tr><th>Day</th><th>File</th><th>Size</th></tr>")?;
+    let mut total = 0u64;
+    for (name, size) in logs {
+        total += *size as u64;
+        write!(
+            out,
+            "<tr><td>{}-{}-{}</td><td><a href=\"/log/{name}\" download>{name}</a></td>\
+<td>{:.1} KB</td></tr>",
+            &name[0..4],
+            &name[4..6],
+            &name[6..8],
+            *size as f32 / 1000.0
+        )?;
+    }
+    write!(out, "</table><p>{:.1} MB in all.</p>", total as f32 / 1e6)
+}
+
+/// A log file from the card, streamed a chunk at a time (each read is short, so the screen and
+/// other connections carry on between them).
+async fn send_log_file<S: Write, P: Platform>(
+    sock: &mut S,
+    p: &mut P,
+    buf: &mut [u8],
+    name: &str,
+    size: u32,
+    newest: bool,
+) -> Result<(), HttpError> {
+    const CHUNK: usize = 2048;
+    let mut head = BufWriter::new(buf);
+    let _ = write!(
+        head,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\n\
+Connection: close\r\nCache-Control: {}\r\n\r\n",
+        if newest { "no-store" } else { "max-age=86400" }
+    );
+    http::write_all(sock, head.as_bytes()).await?;
+    let mut offset = 0;
+    while offset < size {
+        let want = CHUNK.min((size - offset) as usize);
+        let n = match p.log_read(name, offset, &mut buf[..want]) {
+            Some(n) if n > 0 => n,
+            // Cut short (the card failed mid-file): the client sees fewer bytes than promised.
+            _ => break,
+        };
+        http::write_all(sock, &buf[..n]).await?;
+        offset += n as u32;
+    }
+    sock.flush().await.map_err(|_| HttpError::Io)
+}
 
 /// A page in the shared frame, wider, for content too large for `buf` (the history's charts):
 /// the head goes from `buf`, the page from the heap.
@@ -974,9 +1076,6 @@ mod tests {
                 output: StdVec::new(),
             }
         }
-        fn out(&self) -> StdString {
-            StdString::from_utf8_lossy(&self.output).into_owned()
-        }
     }
 
     impl embedded_io_async::ErrorType for Sock {
@@ -1013,6 +1112,8 @@ mod tests {
         published: StdVec<Published>,
         now: Option<Stamp>,
         history: History,
+        /// SD card log files, by name.
+        logs: StdVec<(&'static str, StdVec<u8>)>,
     }
 
     impl Ota for Fake {
@@ -1077,6 +1178,19 @@ mod tests {
         }
         fn with_history<R>(&self, f: impl FnOnce(&History) -> R) -> R {
             f(&self.history)
+        }
+        fn log_files(&mut self) -> alloc::vec::Vec<(String<12>, u32)> {
+            self.logs
+                .iter()
+                .map(|(n, b)| (String::try_from(*n).unwrap(), b.len() as u32))
+                .collect()
+        }
+        fn log_read(&mut self, name: &str, offset: u32, buf: &mut [u8]) -> Option<usize> {
+            let (_, bytes) = self.logs.iter().find(|(n, _)| *n == name)?;
+            let rest = bytes.get(offset as usize..)?;
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            Some(n)
         }
     }
 
@@ -1224,10 +1338,15 @@ mod tests {
     }
 
     fn run(p: &mut Fake, req: &str) -> StdString {
+        StdString::from_utf8_lossy(&run_raw(p, req)).into_owned()
+    }
+
+    /// The response's bytes, for binary bodies.
+    fn run_raw(p: &mut Fake, req: &str) -> StdVec<u8> {
         let mut sock = Sock::new(req);
         let mut buf = std::vec![0u8; BUF_LEN];
         futures_executor::block_on(handle(&mut sock, p, &mut buf)).unwrap();
-        sock.out()
+        sock.output
     }
 
     fn post(path: &str, body: &str, extra: &str) -> StdString {
@@ -1321,6 +1440,43 @@ mod tests {
         });
         let page = run(&mut p, "GET / HTTP/1.1\r\n\r\n");
         assert!(page.contains("<h2>Upstairs</h2><svg"));
+    }
+
+    #[test]
+    fn log_files_are_public() {
+        let mut p = provisioned();
+        p.status.sd = String::try_from("SDSC v1 0.5 GB, 3 readings logged").unwrap();
+        let today: StdVec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        p.logs = std::vec![
+            ("20261210.PB", std::vec![1, 2, 3]),
+            ("20261211.PB", today.clone()),
+            ("NOTES.TXT", std::vec![9]),
+        ];
+        let index = run(&mut p, "GET /log/ HTTP/1.1\r\n\r\n");
+        assert!(index.starts_with("HTTP/1.1 200"), "{index}");
+        assert!(index.contains("SDSC v1 0.5 GB"));
+        // Newest first; only log files.
+        let a = index.find("/log/20261211.PB").unwrap();
+        let b = index.find("/log/20261210.PB").unwrap();
+        assert!(a < b && !index.contains("NOTES"));
+        assert!(index.contains("<td>2026-12-11</td>") && index.contains("<td>5.0 KB</td>"));
+        assert!(run(&mut p, "GET /log HTTP/1.1\r\n\r\n").contains("Location: /log/"));
+
+        // Streamed whole (more than one chunk); today's isn't cached, a past day's is.
+        let file = run_raw(&mut p, "GET /log/20261211.PB HTTP/1.1\r\n\r\n");
+        let end = file.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = StdString::from_utf8_lossy(&file[..end]);
+        assert!(
+            head.contains("Content-Length: 5000") && head.contains("no-store"),
+            "{head}"
+        );
+        assert_eq!(&file[end + 4..], &today[..]);
+        let past = run(&mut p, "GET /log/20261210.PB HTTP/1.1\r\n\r\n");
+        assert!(past.contains("max-age=86400") && past.ends_with("\u{1}\u{2}\u{3}"));
+        for missing in ["/log/20261209.PB", "/log/NOTES.TXT", "/log/..%2Fsettings"] {
+            let out = run(&mut p, &std::format!("GET {missing} HTTP/1.1\r\n\r\n"));
+            assert!(out.starts_with("HTTP/1.1 404"), "{missing}");
+        }
     }
 
     #[test]
