@@ -185,11 +185,17 @@ impl Log {
         let mut record = [0u8; history::MAX_RECORD];
         let n = sample.encode_record(&mut record);
         let name = history::file_name(sample.time.local_date());
-        let file = self.volumes.open_file_in_dir(
-            self.dir,
-            name.as_str(),
-            Mode::ReadWriteCreateOrAppend,
-        )?;
+        // Not ReadWriteCreateOrAppend: embedded-sdmmc 0.10 takes any error while looking the file
+        // up (a failed read from this card) as "not there" and creates a second file of the same
+        // name. Here only a real NotFound creates it; any other error fails this append.
+        let mode = match self.volumes.find_directory_entry(self.dir, name.as_str()) {
+            Ok(_) => Mode::ReadWriteAppend,
+            Err(Error::NotFound) => Mode::ReadWriteCreate,
+            Err(e) => return Err(e),
+        };
+        let file = self
+            .volumes
+            .open_file_in_dir(self.dir, name.as_str(), mode)?;
         // One write, then close: the file's length only grows once the whole record is on the card.
         let written = self.volumes.write(file, &record[..n]);
         let closed = self.volumes.close_file(file);
