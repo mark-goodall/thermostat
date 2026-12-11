@@ -281,9 +281,10 @@ ESP-IDF.
 
 - WiFi: only the WPA2 PSK derived from passphrase + SSID is stored, never
   the passphrase itself.
-- Admin login: PBKDF2-HMAC-SHA256 (10k rounds, random salt). Sessions are
-  `HttpOnly; SameSite=Strict` cookies. Scripts can use HTTP Basic.
-- First boot: every page redirects to `/setup` to create the admin account.
+- Admin login: the password only (there is one account). PBKDF2-HMAC-SHA256 (10k rounds,
+  random salt). Sessions are `HttpOnly; SameSite=Strict` cookies. Scripts can use HTTP Basic, as
+  user `admin`.
+- First boot: every page redirects to `/setup` to choose the admin password.
 - No WiFi configured (or the network can't be joined for 3 minutes): the
   device opens an open setup AP `thermostat-XXXX` at http://192.168.4.1/
   for 10 minutes.
@@ -323,8 +324,10 @@ A touch display that shows a thermostat's zones and boosts them: a Guition JC324
   `POST /publish` with `Authorization: Bearer <key>` and the same JSON body, answered as the
   backend answers (`201 {"id": n}`, `401`, `422 {"detail": …}`). Set the key under Settings
   (Publish API key), then on the thermostat's settings page under Home server give the
-  dashboard's IP address (the thermostat takes no names there), publish path `/publish` and the
-  same key. Unlike the backend, a zone's
+  dashboard's name (`thermodash.local`) or IP address, publish path `/publish` and the same key.
+  A name is looked up by mDNS (`<name>.local`, an A query) and the address kept for 10 minutes,
+  or until a connection to it fails, so a new DHCP address is picked up. Unlike the backend, a
+  zone's
   `temperature` and `setpoint` may be `null`, as the thermostat sends them without a fresh
   reading. A reading the server doesn't take (no connection, no reply, 408, 429, 5xx) is kept:
   the thermostat queues up to 10, the oldest dropped first, tries the oldest once a minute and
@@ -342,9 +345,14 @@ A touch display that shows a thermostat's zones and boosts them: a Guition JC324
   reads its `/api/status` to show the Boost, and again each minute while one counts down. The
   thermostat is named in the settings by hostname (found by mDNS browsing `_thermostat._tcp`) or
   `a.b.c.d[:port]`.
-- **Web UI:** as the thermostat's: first-boot setup of the admin password (user `admin`), login,
-  settings (name, WiFi, thermostat, passwords, publish key, time zone), power-downs, firmware
-  upload, `/api/status`. Setup access point
+- **History page (`/`, no login):** like thermostat-backend's: each zone's last 24 hours
+  (temperature, dashed setpoint, output on shaded, output disabled in darker red, 10-35 °C), then
+  every zone's humidity (0-100 % RH), drawn as SVG from the day the screen plots (about 47 KB,
+  0.6 s). The last 7 days, which the backend also shows, are not there yet: they would be read
+  from the SD card on each visit.
+- **Web UI:** as the thermostat's: first-boot setup of the admin password (user `admin`), login
+  (password only), status (`/status`), settings (name, WiFi, thermostat, passwords, publish key,
+  time zone), power-downs, firmware upload, `/api/status`. Setup access point
   `dashboard-XXXX` at http://192.168.4.1/ when no WiFi is configured.
 - **Updates:** the same bootloader (embassy-boot-esp, ESP32-S3 support), image format and
   `xtask http-ota`; images carry `@dashboard` and the ESP32-S3 chip id, so neither device accepts

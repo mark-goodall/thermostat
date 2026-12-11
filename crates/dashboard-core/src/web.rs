@@ -4,7 +4,8 @@
 //! |-------|------|------|
 //! | `GET/POST /setup` | – (first boot only) | choose the admin password |
 //! | `GET/POST /login`, `POST /logout` | – | session login |
-//! | `GET /` | yes | status: network, thermostat, zones |
+//! | `GET /` | – | history: each zone's last day plotted, and humidity (see [`crate::charts`]) |
+//! | `GET /status` | yes | status: network, thermostat, zones |
 //! | `GET/POST /settings` | yes | name, WiFi, thermostat, passwords |
 //! | `GET /update` | yes | firmware upload page |
 //! | `POST /api/update` | yes | firmware image body (as the thermostat; `?reboot=0` to stay up) |
@@ -29,7 +30,10 @@ use thermostat_core::webkit::{
     self, Notice, error, notice, read_form, receive_update, redirect, respond,
 };
 
-use crate::history::Stamp;
+extern crate alloc;
+
+use crate::charts;
+use crate::history::{History, Stamp};
 use crate::powerdown::{self, PowerDown};
 use crate::publish::{self, Published};
 use crate::screen::{self, ScreenMode};
@@ -96,6 +100,8 @@ pub trait Platform: Ota {
     fn publish(&mut self, reading: Published) -> u32;
     /// Now, from the thermostat's last reading, with its UTC offset; `None` before the first.
     fn now(&self) -> Option<Stamp>;
+    /// The last day of readings, for the history page.
+    fn with_history<R>(&self, f: impl FnOnce(&History) -> R) -> R;
 }
 
 /// Serve one request on `sock`. `buf` must be [`BUF_LEN`] bytes.
@@ -182,6 +188,17 @@ pub async fn handle<S: Read + Write, P: Platform>(
         (_, path) if !s.is_provisioned() && !path.starts_with("/api/") => {
             redirect(sock, page_buf, "/setup", None).await
         }
+        // Public, as thermostat-backend's history page.
+        (Method::Get, "/") => {
+            let mut body = alloc::string::String::new();
+            let _ = p.with_history(|h| charts::history_page(&mut body, h));
+            let nav = if authed {
+                NAV
+            } else {
+                "<nav><a href=/login>Log in</a></nav>"
+            };
+            send_page(sock, page_buf, "History", nav, &body).await
+        }
         (Method::Get, "/login") => {
             frame(sock, page_buf, "Login", false, |w| login_form(w, None)).await
         }
@@ -190,7 +207,7 @@ pub async fn handle<S: Read + Write, P: Platform>(
             let pass: String<64> = http::form_field(form, "password").unwrap_or_default();
             if s.admin_hash.as_ref().is_some_and(|h| h.verify(&pass)) {
                 let token = new_session(p);
-                redirect(sock, page_buf, "/", Some(&token)).await
+                redirect(sock, page_buf, "/status", Some(&token)).await
             } else {
                 frame(sock, page_buf, "Login", false, |w| {
                     login_form(w, Some("Wrong password"))
@@ -222,7 +239,7 @@ pub async fn handle<S: Read + Write, P: Platform>(
             }
             redirect(sock, page_buf, "/login", Some("")).await
         }
-        (Method::Get, "/") => {
+        (Method::Get, "/status") => {
             let st = p.status();
             let version = p.running_version();
             frame(sock, page_buf, "Status", true, |w| {
@@ -365,10 +382,42 @@ async fn frame<S: Write>(
     nav: bool,
     content: impl FnOnce(&mut BufWriter<'_>) -> core::fmt::Result,
 ) -> Result<(), HttpError> {
-    const NAV: &str = "<nav><a href=/>Status</a><a href=/power-down>Power-downs</a>\
-<a href=/settings>Settings</a><a href=/update>Firmware</a>\
-<form method=post action=/logout><button>Log out</button></form></nav>";
     webkit::page(sock, buf, "Dashboard", nav.then_some(NAV), title, content).await
+}
+
+const NAV: &str = "<nav><a href=/>History</a><a href=/status>Status</a>\
+<a href=/power-down>Power-downs</a><a href=/settings>Settings</a><a href=/update>Firmware</a>\
+<form method=post action=/logout><button>Log out</button></form></nav>";
+
+/// A page in the shared frame, wider, for content too large for `buf` (the history's charts):
+/// the head goes from `buf`, the page from the heap.
+async fn send_page<S: Write>(
+    sock: &mut S,
+    buf: &mut [u8],
+    title: &str,
+    nav: &str,
+    content: &str,
+) -> Result<(), HttpError> {
+    let mut page = alloc::string::String::new();
+    let _ = write!(
+        page,
+        "<!doctype html><html><head><meta charset=utf-8>\
+<meta name=viewport content=\"width=device-width,initial-scale=1\">\
+<title>{title} · Dashboard</title><style>{}{}</style></head><body><header><b>Dashboard</b>{nav}\
+</header><main class=wide><h1>{title}</h1>{content}</main></body></html>",
+        webkit::CSS,
+        charts::CSS
+    );
+    let mut head = BufWriter::new(buf);
+    let _ = write!(
+        head,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+Connection: close\r\nCache-Control: no-store\r\n\r\n",
+        page.len()
+    );
+    http::write_all(sock, head.as_bytes()).await?;
+    http::write_all(sock, page.as_bytes()).await?;
+    sock.flush().await.map_err(|_| HttpError::Io)
 }
 
 /// Add a power-down (`start`, `end`: `datetime-local` values) or remove one (`remove=START-END`,
@@ -963,6 +1012,7 @@ mod tests {
         status: DeviceStatus,
         published: StdVec<Published>,
         now: Option<Stamp>,
+        history: History,
     }
 
     impl Ota for Fake {
@@ -1024,6 +1074,9 @@ mod tests {
         }
         fn now(&self) -> Option<Stamp> {
             self.now
+        }
+        fn with_history<R>(&self, f: impl FnOnce(&History) -> R) -> R {
+            f(&self.history)
         }
     }
 
@@ -1232,8 +1285,42 @@ mod tests {
         );
         assert!(page.starts_with("HTTP/1.1 200") && page.contains("<legend>Thermostat</legend>"));
         assert!(
-            run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n")).starts_with("HTTP/1.1 200")
+            run(&mut p, &std::format!("GET /status HTTP/1.1\r\n{BASIC}\r\n"))
+                .starts_with("HTTP/1.1 200")
         );
+    }
+
+    #[test]
+    fn history_page_is_public() {
+        let mut p = provisioned();
+        let page = run(&mut p, "GET / HTTP/1.1\r\n\r\n");
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
+        assert!(page.contains("<h1>History</h1><p>No readings yet.</p>"));
+        assert!(page.contains("<a href=/login>Log in</a>") && !page.contains("/settings"));
+        let len: usize = page
+            .split("Content-Length: ")
+            .nth(1)
+            .and_then(|s| s.split("\r\n").next())
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        assert_eq!(len, page.split("\r\n\r\n").nth(1).unwrap().len());
+        // Logged in: the full navigation; the status page still needs it.
+        let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
+        assert!(page.contains("<a href=/status>Status</a>") && page.contains("Log out"));
+        assert!(run(&mut p, "GET /status HTTP/1.1\r\n\r\n").contains("Location: /login"));
+        // Readings: a chart per zone.
+        p.history.push(crate::history::Sample {
+            time: Stamp::parse("2026-12-11T08:00:00+00:00").unwrap(),
+            zones: heapless::Vec::from_slice(&[crate::history::ZoneSample {
+                temperature: Some(1850),
+                name: crate::status::ZoneName::try_from("Upstairs").unwrap(),
+                ..Default::default()
+            }])
+            .unwrap(),
+            output_disabled: false,
+        });
+        let page = run(&mut p, "GET / HTTP/1.1\r\n\r\n");
+        assert!(page.contains("<h2>Upstairs</h2><svg"));
     }
 
     #[test]
@@ -1366,7 +1453,7 @@ mod tests {
 \"publisher\":\"thermostat\",\"heap_free\":0,\
 \"sd\":\"SDHC 31.9 GB, 3 readings logged\",\"plot_readings\":0,\"backlight\":40,\"touch\":{\"interrupts\":0,\"reads\":0,\"events\":0,\"errors\":0,\"last\":null}}"
         );
-        let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
+        let page = run(&mut p, &std::format!("GET /status HTTP/1.1\r\n{BASIC}\r\n"));
         assert!(page.contains("<td>SD card</td><td>SDHC 31.9 GB, 3 readings logged</td>"));
         assert!(page.contains("<td>Screen</td><td>on, 40 %</td>"));
         assert!(page.contains("<td>wifi 192.168.88.60, signal -71 dBm</td>"));
@@ -1377,11 +1464,11 @@ mod tests {
         // No thermostat set: named as it names itself, and Boost needs it set.
         p.settings.thermostat.clear();
         p.status.failure = Some(Failure::NoReadings);
-        let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
+        let page = run(&mut p, &std::format!("GET /status HTTP/1.1\r\n{BASIC}\r\n"));
         assert!(page.contains("No readings from thermostat, last update 19:06"));
         assert!(page.contains("Boost needs the thermostat's name or address"));
         p.status.publisher.clear();
-        let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
+        let page = run(&mut p, &std::format!("GET /status HTTP/1.1\r\n{BASIC}\r\n"));
         assert!(page.contains("no readings yet"));
     }
 

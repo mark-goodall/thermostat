@@ -50,6 +50,8 @@ pub struct ZonePlot {
     pub temperature: String,
     pub setpoint: String,
     pub heating: String,
+    /// While the thermostat's output was disabled (by hand or a power-down).
+    pub disabled: String,
 }
 
 /// A time-axis label: its x in pixels and the local time.
@@ -242,10 +244,25 @@ pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> Zone
     }
     finish(&mut line, &mut plot.setpoint);
 
-    // Heating: shaded from each heating reading to the next (or for at most GAP_S).
-    let mut run: Option<u32> = None; // start of the current heating run
+    plot.heating = shading(&scale, samples(), latest.time.utc, |s| {
+        reading(s, zone).is_some_and(|z| z.heating)
+    });
+    plot.disabled = shading(&scale, samples(), latest.time.utc, |s| s.output_disabled);
+    plot.setpoint.truncate(plot.setpoint.trim_end().len());
+    plot
+}
+
+/// Full-height shading from each reading `on` holds for to the next (or for at most GAP_S).
+fn shading<'a>(
+    scale: &Scale,
+    samples: impl Iterator<Item = &'a Sample>,
+    latest: u32,
+    on: impl Fn(&Sample) -> bool,
+) -> String {
+    let mut out = String::new();
+    let mut run: Option<u32> = None; // start of the current run
     let mut previous: Option<u32> = None;
-    let h = area.height;
+    let h = scale.area.height;
     let shade = |out: &mut String, from: u32, to: u32| {
         let (x0, x1) = (scale.x(from), scale.x(to));
         if x1 > x0 {
@@ -256,19 +273,18 @@ pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> Zone
             out.push_str("Z ");
         }
     };
-    for s in samples() {
+    for s in samples {
         let t = s.time.utc;
         if let (Some(start), Some(p)) = (run, previous)
             && t - p > GAP_S
         {
-            shade(&mut plot.heating, start, p + GAP_S);
+            shade(&mut out, start, p + GAP_S);
             run = None;
         }
-        let heating = reading(s, zone).is_some_and(|z| z.heating);
-        match (run, heating) {
+        match (run, on(s)) {
             (None, true) => run = Some(t),
             (Some(start), false) => {
-                shade(&mut plot.heating, start, t);
+                shade(&mut out, start, t);
                 run = None;
             }
             _ => {}
@@ -276,12 +292,10 @@ pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> Zone
         previous = Some(t);
     }
     if let Some(start) = run {
-        shade(&mut plot.heating, start, latest.time.utc);
+        shade(&mut out, start, latest);
     }
-    let trim = |s: &mut String| s.truncate(s.trim_end().len());
-    trim(&mut plot.setpoint);
-    trim(&mut plot.heating);
-    plot
+    out.truncate(out.trim_end().len());
+    out
 }
 
 /// Time-axis labels (local time, every `span.tick_s`) for the `span` ending at `end`.

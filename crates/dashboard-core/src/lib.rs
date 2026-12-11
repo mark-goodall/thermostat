@@ -10,6 +10,7 @@
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod charts;
 pub mod client;
 pub mod fat32;
 pub mod history;

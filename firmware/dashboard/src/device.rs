@@ -401,4 +401,8 @@ impl Platform for Handle {
     fn now(&self) -> Option<dashboard_core::history::Stamp> {
         crate::clock::now()
     }
+
+    fn with_history<R>(&self, f: impl FnOnce(&History) -> R) -> R {
+        self.with(|d| f(&d.history))
+    }
 }
