@@ -191,7 +191,7 @@ export struct Tick {
     text: string,
 }
 
-// One zone's plot, full screen, like thermostat-backend's: temperature, dashed setpoint, heating
+// One zone's plot, full screen: temperature, dashed setpoint, heating
 // shaded, on a fixed 10-35 °C scale, over the last 2 or 24 hours (the buttons at the bottom).
 // Tap anywhere else to go back.
 component PlotScreen inherits Rectangle {
@@ -462,7 +462,7 @@ export struct HumidityLine {
     line: string,
 }
 
-// Every zone's humidity over the last day on one plot, like thermostat-backend's: 0-100 % RH, a
+// Every zone's humidity over the last day on one plot: 0-100 % RH, a
 // colour per zone named at the top. Tap anywhere to go back.
 component HumidityScreen inherits Rectangle {
     in property <[HumidityLine]> lines;

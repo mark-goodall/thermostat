@@ -1,5 +1,5 @@
-//! `POST /publish`: the thermostat's minute readings, taken as the backend (`backend/` in this
-//! repository) takes them, so the thermostat can publish to either.
+//! `POST /publish`: the thermostat's minute readings (its home server link,
+//! `thermostat_core::remote`).
 //!
 //! The thermostat sends (`thermostat_core::remote::publish_json`), with `Authorization: Bearer <key>`:
 //!
@@ -8,11 +8,10 @@
 //!  "temperature":18.6,"setpoint":18.0,"humidity":54.0,"output":false}],"output_disabled":false}
 //! ```
 //!
-//! As the backend: `time` must carry its UTC offset; each zone needs `name` and `output`;
-//! `humidity` may be missing or `null`; other fields are ignored. The reply is `201 {"id":n}`,
-//! `401` for a missing or wrong key and `422` for a body that isn't a publish. One difference:
-//! `temperature` and `setpoint` may be `null` (or missing), which the thermostat sends for a zone
-//! without a fresh reading and the backend refuses.
+//! `time` must carry its UTC offset; each zone needs `name` and `output`; `temperature`,
+//! `setpoint` and `humidity` may be missing or `null` (the thermostat sends `null` for a zone
+//! without a fresh reading); other fields are ignored. The reply is `201 {"id":n}`, `401` for a
+//! missing or wrong key and `422 {"detail":…}` for a body that isn't a publish.
 
 use heapless::{String, Vec};
 use serde::Deserialize;
@@ -130,7 +129,7 @@ impl Published {
 mod tests {
     use super::*;
 
-    // From backend/tests/test_publish.py: captured from upstairs.local on firmware 0.8.1.
+    // Captured from upstairs.local on firmware 0.8.1.
     const UPSTAIRS: &[u8] = br#"{"thermostat":"upstairs","time":"2026-12-02T10:57:04+00:00","zones":[{"name":"Zone 1","temperature":17.8,"setpoint":20.0,"humidity":60.0,"output":true}],"output_disabled":false}"#;
     // thermostat_core::remote's publish_body test: two zones, the second without a reading.
     const DUAL: &[u8] = br#"{"thermostat":"thermostat","time":"2026-12-01T16:20:05+00:00","zones":[{"name":"Up\"stairs","temperature":19.1,"setpoint":20.0,"humidity":54.6,"output":true},{"name":"Zone 2","temperature":null,"setpoint":null,"humidity":null,"output":false}],"output_disabled":false}"#;
@@ -234,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn as_the_backend_takes_them() {
+    fn bodies_taken_and_refused() {
         // Summer time keeps its offset; no humidity (firmware before 0.8.1); no thermostat name.
         let p = parse(br#"{"time":"2026-07-01T16:20:00+01:00","zones":[{"name":"Zone 1","temperature":17.9,"setpoint":20.0,"output":true}],"output_disabled":true}"#).unwrap();
         assert_eq!(

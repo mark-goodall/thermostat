@@ -1,6 +1,6 @@
 //! A zone's plot over the last two hours or the last day, as SVG path commands for Slint `Path`
-//! elements whose viewbox is the plot area in pixels: like thermostat-backend's history plots, a
-//! temperature line, the setpoint as a dashed step line, and shading while heating, on a fixed
+//! elements whose viewbox is the plot area in pixels: a temperature line, the setpoint as a dashed
+//! step line, and shading while heating, on a fixed
 //! 10-35 °C scale. A day is 1440 readings across ~430 pixels, so the temperature line keeps at
 //! most one point per pixel column and the setpoint only its corners.
 
@@ -50,8 +50,6 @@ pub struct ZonePlot {
     pub temperature: String,
     pub setpoint: String,
     pub heating: String,
-    /// While the thermostat's output was disabled (by hand or a power-down).
-    pub disabled: String,
 }
 
 /// A time-axis label: its x in pixels and the local time.
@@ -182,7 +180,7 @@ fn line<'a>(
 }
 
 /// Zone `zone`'s humidity over the `span` ending at the latest sample, as a line on a fixed
-/// 0-100 % RH scale (like thermostat-backend's humidity plot); empty without humidity readings.
+/// 0-100 % RH scale; empty without humidity readings.
 pub fn humidity_line(history: &History, zone: usize, area: Area, span: Span) -> String {
     let Some(latest) = history.latest() else {
         return String::new();
@@ -247,7 +245,6 @@ pub fn zone_plot(history: &History, zone: usize, area: Area, span: Span) -> Zone
     plot.heating = shading(&scale, samples(), latest.time.utc, |s| {
         reading(s, zone).is_some_and(|z| z.heating)
     });
-    plot.disabled = shading(&scale, samples(), latest.time.utc, |s| s.output_disabled);
     plot.setpoint.truncate(plot.setpoint.trim_end().len());
     plot
 }

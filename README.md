@@ -22,9 +22,11 @@ driving the zone relay on GPIO16, with a status LED on GPIO23.
 | `crates/dashboard-ui` | the dashboard's Slint UI, for the firmware (`mcu`) and a desktop build (`desktop`, `dashboard-desktop`) |
 | `crates/axs15231b` | display + touch driver for the dashboard's panel (vendored from axs15231b-esp-hal 0.5.2, see its README) |
 | `firmware/dashboard` | the dashboard firmware (ESP32-S3, see "Dashboard") |
+| `crates/mdns-kit` | mDNS pieces both firmwares use (queries, reply parsing, on edge-mdns) |
 | `xtask` | build/flash/emulate/update tooling and the end-to-end tests |
-| `backend` | thermostat-backend: the server the thermostat publishes readings to (Python, uv; see `backend/README.md`) |
 | `tools/qemu` | patch + build script for Espressif QEMU so it can run esp-hal firmware |
+
+The thermostat's home server is the dashboard (see "Dashboard").
 
 ## Flash layout (4 MiB)
 
@@ -304,37 +306,33 @@ A touch display that shows a thermostat's zones and boosts them: a Guition JC324
   Boost button, and a line saying which thermostat and when its last reading came ("No readings
   from …" after 3 minutes without one). The UI is
   `crates/dashboard-ui/ui/dashboard.slint`, rendered landscape by Slint's software renderer.
-  Tapping a dial opens that zone's last two hours, as thermostat-backend plots them
-  (temperature, dashed setpoint, heating shaded, 10-35 °C); its "24 h" button shows the last day
-  instead, and tapping the plot goes back. The Humidity button at the bottom left shows every
-  zone's humidity over the last day on one plot (0-100 % RH, a colour per zone, as the backend's
-  humidity plot; zones without humidity readings are left out); tapping it goes back.
+  Tapping a dial opens that zone's last two hours (temperature, dashed setpoint, heating shaded,
+  10-35 °C); its "24 h" button shows the last day instead, and tapping the plot goes back. The
+  Humidity button at the bottom left shows every zone's humidity over the last day on one plot
+  (0-100 % RH, a colour per zone; zones without humidity readings are left out); tapping it goes
+  back.
 - **SD card:** each reading is appended to `LOG/YYYYMMDD.PB` (one file per local day), as
-  length-delimited protobuf `Sample`s (schema: `crates/dashboard-core/history.proto`), with what
-  the backend stores: time with its offset, `output_disabled`, and per zone name, temperature,
+  length-delimited protobuf `Sample`s (schema: `crates/dashboard-core/history.proto`), with all
+  the thermostat publishes: time with its offset, `output_disabled`, and per zone name, temperature,
   setpoint, humidity and output (about 25 bytes a zone). Logs from before publishing hold status
   reads without names, humidity or `output_disabled`, and still load. After a restart the plots
-  start from the card's last day. `tools/db-to-sdlog.py thermostat.db OUT [--merge CARD/LOG]`
-  converts the backend's database into these files (OUT/LOG/YYYYMMDD.PB) to copy onto the card;
-  `--merge` keeps the card's own readings where the database has none within 30 s. A card the
+  start from the card's last day. A card the
   FAT driver can't read (no partition table, exFAT, damaged) is formatted FAT32; one that doesn't
   answer is left alone. SPI: CS 10, MOSI 11, SCK 12, MISO 13. The card's state is on the status
   page and in `/api/status` (`sd`).
-- **Readings:** the thermostat publishes to the dashboard as it would to the backend:
-  `POST /publish` with `Authorization: Bearer <key>` and the same JSON body, answered as the
-  backend answers (`201 {"id": n}`, `401`, `422 {"detail": …}`). Set the key under Settings
+- **Readings:** the thermostat publishes to the dashboard: `POST /publish` with
+  `Authorization: Bearer <key>` and its JSON body, answered `201 {"id": n}`, `401` or
+  `422 {"detail": …}`. Set the key under Settings
   (Publish API key), then on the thermostat's settings page under Home server give the
   dashboard's name (`thermodash.local`) or IP address, publish path `/publish` and the same key.
   A name is looked up by mDNS (`<name>.local`, an A query) and the address kept for 10 minutes,
-  or until a connection to it fails, so a new DHCP address is picked up. Unlike the backend, a
-  zone's
-  `temperature` and `setpoint` may be `null`, as the thermostat sends them without a fresh
-  reading. A reading the server doesn't take (no connection, no reply, 408, 429, 5xx) is kept:
+  or until a connection to it fails, so a new DHCP address is picked up. A zone's `temperature`
+  and `setpoint` may be `null`, as the thermostat sends them without a fresh reading. A reading the server doesn't take (no connection, no reply, 408, 429, 5xx) is kept:
   the thermostat queues up to 10, the oldest dropped first, tries the oldest once a minute and
   sends the lot, oldest first, as soon as one is taken; a reading refused with another 4xx is
   dropped. The thermostat's status shows how many are queued (`server.queued` in
   `/api/status`).
-- **Power-downs:** `GET /schedule` with the same key answers as the backend's: ended power-downs
+- **Power-downs:** `GET /schedule` with the same key gives the thermostat its off windows: ended power-downs
   are deleted, then up to 4 that haven't ended and start within 3 days are returned, earliest
   first (`[{"start": …, "end": …}]`, with offsets). Set the thermostat's schedule path to
   `/schedule`. Add and remove them on the Power-downs page, in the time zone set under Settings
@@ -345,13 +343,14 @@ A touch display that shows a thermostat's zones and boosts them: a Guition JC324
   reads its `/api/status` to show the Boost, and again each minute while one counts down. The
   thermostat is named in the settings by hostname (found by mDNS browsing `_thermostat._tcp`) or
   `a.b.c.d[:port]`.
-- **History page (`/`, no login):** like thermostat-backend's: each zone's last 24 hours
-  (temperature, dashed setpoint, output on shaded, output disabled in darker red, 10-35 °C), then
-  every zone's humidity (0-100 % RH), drawn as SVG from the day the screen plots (about 47 KB,
-  0.6 s). Below them the last 7 days are drawn in the browser: a script on the page fetches the
-  last 8 days' log files from the card one at a time (the dashboard serves two connections),
-  decodes the protobuf by hand (no libraries, no internet needed) and draws the same charts.
-  Measured: 5.8 s on a first visit (about 75 KB a day), 1.2 s once past days are cached.
+- **History page (`/`, no login):** the last 24 hours and the last 7 days, each zone's temperature, dashed setpoint, output on shaded and output disabled in
+  darker red (10-35 °C), then every zone's humidity (0-100 % RH). The browser draws them from the
+  card: `/history.js` (cached until the firmware changes) reads `/log/index.json`, fetches the
+  newest 8 days' files one at a time (the dashboard serves two connections), newest first so the
+  day is drawn at once, decodes the protobuf by hand (no libraries, no internet needed) and draws
+  SVG. Measured: the day after 0.9 s and the week after 4.3 s on a first visit, 0.5 s once past
+  days are cached. `cargo test -p dashboard-core` runs the script's decoder and charts in Node
+  (skipped without Node) on records the firmware's encoder writes.
 - **SD card page (`/log/`, no login):** the card's log files, newest first, each a download
   (`/log/YYYYMMDD.PB`), streamed from the card 2 KB at a time. Past days may be cached for a day;
   today's file isn't cached.
@@ -438,15 +437,13 @@ logic, the network stack, the web server and the serial protocol. WiFi is not
 emulated: QEMU provides an Ethernet MAC instead, selected by the `qemu`
 feature. The WiFi code is compile-checked and will need checking on hardware.
 
-`.github/workflows/ci.yml` runs the pre-commit checks, host tests, the backend's
-tests, the firmware builds (thermostat and dashboard), the dashboard's desktop
-render, and the QEMU end-to-end suite (with the patched QEMU cached).
+`.github/workflows/ci.yml` runs the pre-commit checks, host tests, the firmware
+builds (thermostat and dashboard), the dashboard's desktop render, and the QEMU
+end-to-end suite (with the patched QEMU cached).
 
-pre-commit (`.pre-commit-config.yaml`) covers both halves: on commit, whitespace
-and file checks, `cargo fmt`, and for `backend/` ruff, ty and the uv lock check;
-on push, clippy and the tests for the host crates, and the backend's pytest.
-Install it once from the repository root with
-`uv run --project backend pre-commit install`.
+pre-commit (`.pre-commit-config.yaml`): on commit, whitespace and file checks and
+`cargo fmt`; on push, clippy and the tests for the host crates. Install it once
+from the repository root with `uvx pre-commit install`.
 
 ## Hardware results (ESP32 rev 1.0, 4 MB, CH340 dev board, 2026-10-19)
 

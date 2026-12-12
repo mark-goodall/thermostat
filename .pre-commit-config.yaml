@@ -1,6 +1,6 @@
-# Install once, from the repository root, with: uv run --project backend pre-commit install
-# (pre-commit is one of the backend's dev dependencies). That sets up both hook types below: the
-# quick checks on commit, and the tests on push. CI runs the commit-stage hooks on every file.
+# Install once, from the repository root, with: uvx pre-commit install
+# That sets up both hook types below: the quick checks on commit, and the tests on push. CI runs
+# the commit-stage hooks on every file.
 default_install_hook_types: [pre-commit, pre-push]
 default_stages: [pre-commit]
 # Third-party code: the 3D-model framework submodule and the vendored panel driver.
@@ -21,33 +21,6 @@ repos:
       - id: check-added-large-files
       - id: detect-private-key
 
-  # The backend (Python, uv project in backend/).
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.6 # keep in step with ruff in backend/pyproject.toml
-    hooks:
-      - id: ruff-check
-        args: [--fix]
-        files: ^backend/
-      - id: ruff-format
-        files: ^backend/
-
-  - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: v1.0.0 # ty version
-    hooks:
-      # Type-checks the whole backend with its locked dependencies; --frozen stops the hook's own,
-      # newer uv from rewriting uv.lock.
-      - id: ty
-        args: [--frozen, --directory, backend]
-        files: ^backend/
-        always_run: false
-
-  - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.11.32 # keep in step with the uv used to write backend/uv.lock
-    hooks:
-      - id: uv-lock # fails if uv.lock is out of date with pyproject.toml
-        args: [--directory, backend]
-        files: ^backend/(uv\.lock|pyproject\.toml)$
-
   - repo: local
     hooks:
       # The firmware and its tools (Rust). The firmware crates themselves need the Xtensa
@@ -60,22 +33,15 @@ repos:
         pass_filenames: false
       - id: cargo-clippy
         name: cargo clippy (host crates)
-        entry: cargo clippy -p thermostat-core -p embassy-boot-esp -p xtask -p dashboard-core --all-targets --features embassy-boot-esp/std -- -D warnings
+        entry: cargo clippy -p thermostat-core -p embassy-boot-esp -p xtask -p dashboard-core -p mdns-kit --all-targets --features embassy-boot-esp/std -- -D warnings
         language: system
         files: \.rs$|Cargo\.(toml|lock)$
         pass_filenames: false
         stages: [pre-push]
       - id: cargo-test
         name: cargo test (host crates)
-        entry: cargo test -p thermostat-core -p embassy-boot-esp -p xtask -p dashboard-core --features embassy-boot-esp/std
+        entry: cargo test -p thermostat-core -p embassy-boot-esp -p xtask -p dashboard-core -p mdns-kit --features embassy-boot-esp/std
         language: system
         files: \.rs$|Cargo\.(toml|lock)$
-        pass_filenames: false
-        stages: [pre-push]
-      - id: pytest
-        name: pytest (backend)
-        entry: uv run --directory backend pytest -q
-        language: system
-        files: ^backend/
         pass_filenames: false
         stages: [pre-push]

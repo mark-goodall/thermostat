@@ -1,8 +1,8 @@
-//! Power-downs: times the thermostat holds its output off, served to it as the backend serves them.
+//! Power-downs: times the thermostat holds its output off, served to it as its schedule.
 //!
 //! The thermostat GETs its schedule path (`/schedule`) every 5 minutes with the same Bearer key it
-//! publishes with (see `thermostat_core::remote`). As the backend, the dashboard first drops the
-//! power-downs that have ended, then replies with up to [`REPLY_MAX`] that haven't ended and start
+//! publishes with (see `thermostat_core::remote`). The dashboard first drops the power-downs that
+//! have ended, then replies with up to [`REPLY_MAX`] that haven't ended and start
 //! within [`REPLY_WINDOW_S`] (so one in progress is included), earliest first:
 //!
 //! ```text
@@ -19,7 +19,7 @@ use thermostat_core::clock::{TimeZone, days_from_civil};
 
 /// Most power-downs kept.
 pub const MAX: usize = 16;
-/// As the backend: at most this many in a reply, starting within this long.
+/// At most this many in a reply, starting within this long.
 pub const REPLY_MAX: usize = 4;
 pub const REPLY_WINDOW_S: u32 = 3 * 86_400;
 
@@ -36,7 +36,7 @@ pub type PowerDowns = Vec<PowerDown, MAX>;
 /// Bytes per power-down in the settings record: start and end, u32 little-endian.
 pub const ENCODED_LEN: usize = 8;
 
-/// Drop the power-downs that ended before `now`, as the backend's prune; whether any were.
+/// Drop the power-downs that ended before `now`; whether any were.
 pub fn prune(list: &mut PowerDowns, now: u32) -> bool {
     let before = list.len();
     list.retain(|p| p.end >= now);
@@ -209,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn list_and_reply_as_the_backend() {
+    fn list_and_reply() {
         let now = utc("2026-12-02T12:00:00Z");
         let h = 3600;
         let mut list = PowerDowns::new();

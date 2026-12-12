@@ -4,15 +4,17 @@
 //! |-------|------|------|
 //! | `GET/POST /setup` | – (first boot only) | choose the admin password |
 //! | `GET/POST /login`, `POST /logout` | – | session login |
-//! | `GET /` | – | history: each zone's last day plotted, and humidity (see [`crate::charts`]) |
+//! | `GET /` | – | history: the last day and week, drawn in the browser (see [`crate::charts`]) |
+//! | `GET /history.js` | – | the script that draws them, from the log files |
+//! | `GET /log/index.json` | – | the log files and their sizes, for the script |
 //! | `GET /log/`, `GET /log/YYYYMMDD.PB` | – | the SD card's log: an index, and each file |
 //! | `GET /status` | yes | status: network, thermostat, zones |
 //! | `GET/POST /settings` | yes | name, WiFi, thermostat, passwords |
 //! | `GET /update` | yes | firmware upload page |
 //! | `POST /api/update` | yes | firmware image body (as the thermostat; `?reboot=0` to stay up) |
 //! | `GET /api/status` | – | JSON status |
-//! | `POST /publish` | Bearer key | the thermostat's reading, as the backend takes it (see [`crate::publish`]) |
-//! | `GET /schedule` | Bearer key | the power-downs, as the backend's (see [`crate::powerdown`]) |
+//! | `POST /publish` | Bearer key | the thermostat's reading (see [`crate::publish`]) |
+//! | `GET /schedule` | Bearer key | the power-downs, for the thermostat (see [`crate::powerdown`]) |
 //! | `GET/POST /power-down` | yes | add and remove power-downs |
 //!
 //! "yes" accepts a session cookie or HTTP Basic (`admin`, for scripts such as `xtask http-ota`).
@@ -24,7 +26,7 @@ use embedded_io_async::{Read, Write};
 use heapless::{String, Vec};
 use thermostat_core::auth::{DEFAULT_ITERATIONS, PasswordHash, Sessions, TOKEN_LEN, wpa_psk};
 use thermostat_core::codec::{base64, hex};
-use thermostat_core::http::{self, BufWriter, Escape, HttpError, Method, Request};
+use thermostat_core::http::{self, BufWriter, Escape, HttpError, Json, Method, Request};
 use thermostat_core::platform::Ota;
 use thermostat_core::store::StoreError;
 use thermostat_core::webkit::{
@@ -34,7 +36,7 @@ use thermostat_core::webkit::{
 extern crate alloc;
 
 use crate::charts;
-use crate::history::{self, History, Stamp};
+use crate::history::{self, Stamp};
 use crate::powerdown::{self, PowerDown};
 use crate::publish::{self, Published};
 use crate::screen::{self, ScreenMode};
@@ -101,8 +103,6 @@ pub trait Platform: Ota {
     fn publish(&mut self, reading: Published) -> u32;
     /// Now, from the thermostat's last reading, with its UTC offset; `None` before the first.
     fn now(&self) -> Option<Stamp>;
-    /// The last day of readings, for the history page.
-    fn with_history<R>(&self, f: impl FnOnce(&History) -> R) -> R;
     /// The SD card's log files and their sizes, by name; empty without a card.
     fn log_files(&mut self) -> alloc::vec::Vec<(String<12>, u32)>;
     /// Up to `buf.len()` bytes of log file `name` from `offset` (0 at its end); `None` if it can't
@@ -194,15 +194,48 @@ pub async fn handle<S: Read + Write, P: Platform>(
         (_, path) if !s.is_provisioned() && !path.starts_with("/api/") => {
             redirect(sock, page_buf, "/setup", None).await
         }
-        // Public, as thermostat-backend's history page.
+        // Public; drawn in the browser from the log.
         (Method::Get, "/") => {
             let mut body = alloc::string::String::new();
-            let _ = p.with_history(|h| charts::history_page(&mut body, h));
+            let _ = charts::history_page(&mut body, p.running_version());
             let nav = if authed { NAV } else { PUBLIC_NAV };
             send_page(sock, page_buf, "History", nav, &body).await
         }
+        (Method::Get, "/history.js") => {
+            // The page asks for it with the firmware version in the URL, so a year is safe.
+            let mut head = BufWriter::new(page_buf);
+            let _ = write!(
+                head,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\n\
+Connection: close\r\nCache-Control: max-age=31536000, immutable\r\n\r\n",
+                charts::SCRIPT.len()
+            );
+            http::write_all(sock, head.as_bytes()).await?;
+            http::write_all(sock, charts::SCRIPT.as_bytes()).await?;
+            sock.flush().await.map_err(|_| HttpError::Io)
+        }
         // The SD card's log, public as the history page is: an index, and each file.
         (Method::Get, "/log") => redirect(sock, page_buf, "/log/", None).await,
+        (Method::Get, "/log/index.json") => {
+            let files = p.log_files();
+            respond(
+                sock,
+                page_buf,
+                200,
+                "application/json",
+                &["Cache-Control: no-store"],
+                |w| {
+                    w.write_char('[')?;
+                    let logs = files.iter().filter(|(n, _)| history::is_log_name(n));
+                    for (i, (name, size)) in logs.enumerate() {
+                        let sep = if i > 0 { "," } else { "" };
+                        write!(w, "{sep}{{\"name\":\"{name}\",\"size\":{size}}}")?;
+                    }
+                    w.write_char(']')
+                },
+            )
+            .await
+        }
         (Method::Get, "/log/") => {
             let files = p.log_files();
             let card = p.status().sd;
@@ -361,7 +394,7 @@ pub async fn handle<S: Read + Write, P: Platform>(
                         write!(
                             w,
                             "{{\"ok\":true,\"version\":\"{}\",\"reboot\":{reboot}}}",
-                            Escape(&version)
+                            Json(&version)
                         )
                     })
                     .await
@@ -378,7 +411,7 @@ pub async fn handle<S: Read + Write, P: Platform>(
     }
 }
 
-/// The 401 for a missing or wrong Bearer key, as the backend's.
+/// The 401 for a missing or wrong Bearer key.
 async fn bad_key<S: Write>(sock: &mut S, buf: &mut [u8]) -> Result<(), HttpError> {
     respond(
         sock,
@@ -995,10 +1028,10 @@ fn status_json(
     write!(
         w,
         "{{\"version\":\"{}\",\"uptime_s\":{},\"provisioned\":{},\"network\":\"{}\",\"rssi\":",
-        Escape(version),
+        Json(version),
         st.uptime_s,
         s.is_provisioned(),
-        Escape(&st.network),
+        Json(&st.network),
     )?;
     match st.rssi {
         Some(r) => write!(w, "{r}")?,
@@ -1007,7 +1040,7 @@ fn status_json(
     write!(
         w,
         ",\"thermostat\":\"{}\",\"updated\":",
-        Escape(&s.thermostat)
+        Json(&s.thermostat)
     )?;
     match st.shown.as_ref().and_then(|x| x.local_hh_mm()) {
         Some(t) => write!(w, "\"{t}\"")?,
@@ -1028,9 +1061,9 @@ fn status_json(
 \"plot_readings\":{},\"backlight\":{},\
 \"touch\":{{\"interrupts\":{},\"reads\":{},\"events\":{},\"errors\":{},\"last\":",
         st.published,
-        Escape(&st.publisher),
+        Json(&st.publisher),
         st.heap_free,
-        Escape(&st.sd),
+        Json(&st.sd),
         st.plot_readings,
         st.backlight,
         st.touch_interrupts,
@@ -1111,7 +1144,6 @@ mod tests {
         status: DeviceStatus,
         published: StdVec<Published>,
         now: Option<Stamp>,
-        history: History,
         /// SD card log files, by name.
         logs: StdVec<(&'static str, StdVec<u8>)>,
     }
@@ -1176,9 +1208,6 @@ mod tests {
         fn now(&self) -> Option<Stamp> {
             self.now
         }
-        fn with_history<R>(&self, f: impl FnOnce(&History) -> R) -> R {
-            f(&self.history)
-        }
         fn log_files(&mut self) -> alloc::vec::Vec<(String<12>, u32)> {
             self.logs
                 .iter()
@@ -1203,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn schedule_as_the_backend() {
+    fn schedule_for_the_thermostat() {
         let mut p = provisioned();
         let get = |auth: &str| std::format!("GET /schedule HTTP/1.0\r\n{auth}\r\n");
         // No key set, or the wrong one: refused, and nothing pruned.
@@ -1414,7 +1443,8 @@ mod tests {
         let mut p = provisioned();
         let page = run(&mut p, "GET / HTTP/1.1\r\n\r\n");
         assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
-        assert!(page.contains("<h1>History</h1><p>No readings yet.</p>"));
+        assert!(page.contains("<h1>History</h1><h2>Last 24 hours</h2>"));
+        assert!(page.contains("<script src=\"/history.js?v=0.1.0@dashboard\" defer>"));
         assert!(page.contains("<a href=/login>Log in</a>") && !page.contains("/settings"));
         let len: usize = page
             .split("Content-Length: ")
@@ -1427,19 +1457,10 @@ mod tests {
         let page = run(&mut p, &std::format!("GET / HTTP/1.1\r\n{BASIC}\r\n"));
         assert!(page.contains("<a href=/status>Status</a>") && page.contains("Log out"));
         assert!(run(&mut p, "GET /status HTTP/1.1\r\n\r\n").contains("Location: /login"));
-        // Readings: a chart per zone.
-        p.history.push(crate::history::Sample {
-            time: Stamp::parse("2026-12-11T08:00:00+00:00").unwrap(),
-            zones: heapless::Vec::from_slice(&[crate::history::ZoneSample {
-                temperature: Some(1850),
-                name: crate::status::ZoneName::try_from("Upstairs").unwrap(),
-                ..Default::default()
-            }])
-            .unwrap(),
-            output_disabled: false,
-        });
-        let page = run(&mut p, "GET / HTTP/1.1\r\n\r\n");
-        assert!(page.contains("<h2>Upstairs</h2><svg"));
+        // The script, cacheable (its URL changes with the firmware).
+        let js = run(&mut p, "GET /history.js?v=0.1.0@dashboard HTTP/1.1\r\n\r\n");
+        assert!(js.contains("Content-Type: text/javascript") && js.contains("immutable"));
+        assert!(js.ends_with(charts::SCRIPT));
     }
 
     #[test]
@@ -1461,6 +1482,13 @@ mod tests {
         assert!(a < b && !index.contains("NOTES"));
         assert!(index.contains("<td>2026-12-11</td>") && index.contains("<td>5.0 KB</td>"));
         assert!(run(&mut p, "GET /log HTTP/1.1\r\n\r\n").contains("Location: /log/"));
+        // The list the history page's script reads: log files only, by name.
+        let json = run(&mut p, "GET /log/index.json HTTP/1.1\r\n\r\n");
+        assert!(
+            json.ends_with(
+                r#"[{"name":"20261210.PB","size":3},{"name":"20261211.PB","size":5000}]"#
+            )
+        );
 
         // Streamed whole (more than one chunk); today's isn't cached, a past day's is.
         let file = run_raw(&mut p, "GET /log/20261211.PB HTTP/1.1\r\n\r\n");
@@ -1600,6 +1628,20 @@ mod tests {
         p.status.published = 7;
         p.status.publisher = String::try_from("thermostat").unwrap();
         p.status.rssi = Some(-71);
+        // A name the thermostat sent with a backslash and a quote stays valid JSON.
+        let mut odd = p.status.clone();
+        odd.publisher = String::try_from("a\\b\"c").unwrap();
+        core::mem::swap(&mut p.status, &mut odd);
+        let out = run(&mut p, "GET /api/status HTTP/1.1\r\n\r\n");
+        let body = out.split("\r\n\r\n").nth(1).unwrap();
+        #[derive(serde::Deserialize)]
+        struct S {
+            publisher: heapless::String<16>,
+        }
+        let mut buf = [0u8; 64];
+        let (s, _) = serde_json_core::from_slice_escaped::<S>(body.as_bytes(), &mut buf).unwrap();
+        assert_eq!(s.publisher, "a\\b\"c");
+        core::mem::swap(&mut p.status, &mut odd);
         let out = run(&mut p, "GET /api/status HTTP/1.1\r\n\r\n");
         let body = out.split("\r\n\r\n").nth(1).unwrap();
         assert_eq!(

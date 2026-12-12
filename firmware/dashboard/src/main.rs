@@ -1,7 +1,7 @@
 //! Dashboard firmware for the JC3248W535 (ESP32-S3, 16 MB flash, 8 MB PSRAM).
 //!
-//! Shows a thermostat's zones (from the readings it publishes each minute to `POST /publish`, as it
-//! would to the backend) on the touch screen, and boosts a zone from its Boost button. Tapping a
+//! Shows a thermostat's zones (from the readings it publishes each minute to `POST /publish`: the
+//! dashboard is its home server) on the touch screen, and boosts a zone from its Boost button. Tapping a
 //! zone's dial shows its last two hours (or day), logged to the SD card and read back after a
 //! restart. Settings (WiFi, which thermostat, passwords) are on the web
 //! UI; updates go over HTTP like the thermostat's.

@@ -11,7 +11,7 @@ env:
 
 jobs:
   pre-commit:
-    name: pre-commit checks (formatting, lint, types)
+    name: pre-commit checks (formatting, files)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,30 +20,13 @@ jobs:
           components: rustfmt
       - uses: astral-sh/setup-uv@v10.4.1 # setup-uv has no floating major tag (no v10), only full versions
         with:
-          version: "0.11.32" # same uv as the uv-lock hook
-          enable-cache: true
-      - run: uv sync --locked --directory backend
+          version: "0.11.32"
       - uses: actions/cache@v4
         with:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
       # The commit-stage hooks only; clippy and the tests run in their own jobs.
-      - run: uv run --project backend pre-commit run --all-files --show-diff-on-failure
-
-  backend:
-    name: Backend tests (pytest)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v10.4.1
-        with:
-          version: "0.11.32"
-          enable-cache: true
-      - run: uv sync --locked # Python version from backend/.python-version
-      - run: uv run pytest -v
+      - run: uvx pre-commit run --all-files --show-diff-on-failure
 
   host:
     name: Host tests (core logic, bootloader logic, tooling)
@@ -54,8 +37,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy -p thermostat-core -p embassy-boot-esp -p xtask -p dashboard-core --all-targets --features embassy-boot-esp/std -- -D warnings
-      - run: cargo test -p thermostat-core -p embassy-boot-esp -p xtask -p dashboard-core --features embassy-boot-esp/std
+      - run: cargo clippy -p thermostat-core -p embassy-boot-esp -p xtask -p dashboard-core -p mdns-kit --all-targets --features embassy-boot-esp/std -- -D warnings
+      - run: cargo test -p thermostat-core -p embassy-boot-esp -p xtask -p dashboard-core -p mdns-kit --features embassy-boot-esp/std
 
   dashboard-ui:
     name: Dashboard UI (desktop build, render)
