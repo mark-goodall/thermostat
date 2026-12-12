@@ -1,0 +1,10 @@
+[package]
+name = "mdns-kit"
+description = "mDNS pieces shared by the thermostat and the dashboard firmware (on edge-mdns)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+edge-mdns = { workspace = true }
+heapless = { workspace = true }

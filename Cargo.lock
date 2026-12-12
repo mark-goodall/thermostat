@@ -1226,6 +1226,7 @@ dependencies = [
  "esp-storage",
  "heapless 0.9.3",
  "log",
+ "mdns-kit",
  "smoltcp",
  "static_cell",
  "thermostat-core",
@@ -4049,6 +4050,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mdns-kit"
+version = "0.1.0"
+dependencies = [
+ "edge-mdns",
+ "heapless 0.9.3",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6215,6 +6224,7 @@ dependencies = [
  "esp-storage",
  "heapless 0.9.3",
  "log",
+ "mdns-kit",
  "smoltcp",
  "static_cell",
  "thermostat-core",

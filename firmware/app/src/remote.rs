@@ -14,8 +14,8 @@ use alloc::vec;
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use embedded_io_async::Write as _;
 use thermostat_core::clock::TimeZone;
+use thermostat_core::http;
 use thermostat_core::platform::Platform as _;
 use thermostat_core::remote::{self, Error, error, parse_reply, parse_windows, request_head};
 
@@ -94,27 +94,19 @@ async fn request(
     let mut head = alloc::string::String::new();
     request_head(&mut head, method, path, server, key, body.map(str::len))
         .map_err(|_| "request too long")?;
-    let sent = async {
-        sock.write_all(head.as_bytes()).await?;
-        if let Some(b) = body {
-            sock.write_all(b.as_bytes()).await?;
-        }
-        sock.flush().await
-    };
-    sent.await.map_err(|_| "connection lost while sending")?;
     let mut reply = vec![0u8; MAX_REPLY];
-    let mut len = 0;
-    loop {
-        if len == reply.len() {
+    let parts = [head.as_bytes(), body.unwrap_or("").as_bytes()];
+    let len = match http::exchange(&mut sock, &parts, &mut reply).await {
+        Ok(n) => n,
+        Err(e) => {
             sock.abort();
-            return Err("reply too long");
+            return Err(match e {
+                http::ExchangeError::Send => "connection lost while sending",
+                http::ExchangeError::Receive => "connection lost while reading",
+                http::ExchangeError::TooLong => "reply too long",
+            });
         }
-        match sock.read(&mut reply[len..]).await {
-            Ok(0) => break,
-            Ok(n) => len += n,
-            Err(_) => return Err("connection lost while reading"),
-        }
-    }
+    };
     sock.close();
     reply.truncate(len);
     let (status, _) = parse_reply(&reply).ok_or("not an HTTP reply")?;

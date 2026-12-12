@@ -12,6 +12,7 @@ use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::String;
+use thermostat_core::http;
 
 use crate::device::Handle;
 
@@ -40,20 +41,12 @@ async fn exchange(
         .map_err(|_| Failure::Unreachable)?
         .map_err(|_| Failure::Unreachable)?;
     let result = async {
-        thermostat_core::http::write_all(&mut sock, request)
+        let n = http::exchange(&mut sock, &[request], reply)
             .await
-            .map_err(|_| Failure::Unreachable)?;
-        let mut n = 0;
-        loop {
-            match sock.read(&mut reply[n..]).await {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(_) => return Err(Failure::Unreachable),
-            }
-            if n == reply.len() {
-                return Err(Failure::BadStatus); // larger than any status
-            }
-        }
+            .map_err(|e| match e {
+                http::ExchangeError::TooLong => Failure::BadStatus, // larger than any status
+                http::ExchangeError::Send | http::ExchangeError::Receive => Failure::Unreachable,
+            })?;
         let (code, body) = client::parse_reply(&reply[..n]).ok_or(Failure::Unreachable)?;
         let start = body.as_ptr() as usize - reply.as_ptr() as usize;
         Ok((code, start..start + body.len()))

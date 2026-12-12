@@ -3,20 +3,15 @@
 //! find thermostats (offered on the settings page, and how a thermostat named in the settings is
 //! reached).
 
-use core::fmt::Write as _;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
 use edge_mdns::buf::VecBufAccess;
-use edge_mdns::domain::base::Question;
 use edge_mdns::domain::base::Ttl;
-use edge_mdns::domain::base::iana::{Class, Rtype};
-use edge_mdns::domain::rdata::AllRecordData;
 use edge_mdns::host::{Host, Service, ServiceAnswers};
 use edge_mdns::io::{self, IPV4_DEFAULT_SOCKET};
 use edge_mdns::{
-    HostAnswer, HostAnswers, HostAnswersMdnsHandler, HostQuestion, HostQuestions, MdnsError,
-    NameSlice, NoHandler, NoHostAnswers, PeerAnswer, PeerAnswers, PeerAnswersMdnsHandler,
-    RecordDataChain,
+    HostAnswersMdnsHandler, HostQuestions, MdnsError, NoHandler, NoHostAnswers, PeerAnswer,
+    PeerAnswers, PeerAnswersMdnsHandler,
 };
 use edge_nal::UdpSplit;
 use edge_nal_embassy::{Udp, UdpBuffers};
@@ -26,7 +21,8 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
 use esp_hal::rng::Rng;
-use heapless::{String, Vec};
+use heapless::String;
+use mdns_kit::{Seen, ThermostatQuery, WithoutAddress};
 
 use crate::device::Handle;
 
@@ -36,51 +32,6 @@ const BROWSE_EVERY: Duration = Duration::from_secs(60);
 
 fn current_ip(stack: Stack<'_>) -> Option<Ipv4Addr> {
     stack.config_v4().map(|c| c.address.address())
-}
-
-/// edge-mdns' `ServiceAnswers` also emit the host's address records; drop them so the address is
-/// announced once, by the `Host` entry.
-struct WithoutAddress<T>(T);
-
-impl<T: HostAnswers> HostAnswers for WithoutAddress<T> {
-    fn visit<F, E>(&self, mut f: F) -> Result<(), E>
-    where
-        F: FnMut(HostAnswer) -> Result<(), E>,
-        E: From<MdnsError>,
-    {
-        self.0.visit(|answer| match answer.data() {
-            RecordDataChain::Next(AllRecordData::A(_) | AllRecordData::Aaaa(_)) => Ok(()),
-            _ => f(answer),
-        })
-    }
-}
-
-/// PTR question for `_thermostat._tcp.local`.
-struct ThermostatQuery;
-
-impl HostQuestions for ThermostatQuery {
-    fn visit<F, E>(&self, mut f: F) -> Result<(), E>
-    where
-        F: FnMut(HostQuestion) -> Result<(), E>,
-        E: From<MdnsError>,
-    {
-        f(Question::new(
-            NameSlice::new(&["_thermostat", "_tcp", "local"]),
-            Rtype::PTR,
-            Class::IN,
-        ))
-    }
-}
-
-type Text = String<64>;
-
-fn name_of(n: impl core::fmt::Display) -> Text {
-    let mut s = Text::new();
-    let _ = write!(s, "{n}");
-    while s.ends_with('.') {
-        s.pop();
-    }
-    s
 }
 
 /// Records each thermostat's hostname and address from `_thermostat._tcp` answers.
@@ -94,26 +45,11 @@ impl PeerAnswers for Discovery {
         T: IntoIterator<Item = Result<PeerAnswer<'a>, MdnsError>> + Clone + 'a,
         A: IntoIterator<Item = Result<PeerAnswer<'a>, MdnsError>> + Clone + 'a,
     {
-        let mut targets: Vec<Text, 8> = Vec::new(); // SRV targets of thermostat instances
-        let mut addrs: Vec<(Text, [u8; 4]), 8> = Vec::new(); // host -> address
-        for rec in answers.into_iter().chain(additional).flatten() {
-            let owner = name_of(rec.owner());
-            match rec.data() {
-                AllRecordData::Srv(r) if owner.ends_with("._thermostat._tcp.local") => {
-                    let _ = targets.push(name_of(r.target()));
-                }
-                AllRecordData::A(a) => {
-                    let _ = addrs.push((owner, a.addr().octets()));
-                }
-                _ => {}
-            }
-        }
-        for target in &targets {
-            let Some(host) = target.strip_suffix(".local") else {
-                continue;
-            };
-            if let Some((_, addr)) = addrs.iter().find(|(h, _)| h.eq_ignore_ascii_case(target)) {
-                self.dev.with(|d| d.discovered(host, *addr));
+        let seen = Seen::collect(answers, additional, "");
+        for (_, instance, addr) in seen.thermostats() {
+            // Known by its host name (`thermostat` for `thermostat.local`).
+            if let Some(host) = instance.target.strip_suffix(".local") {
+                self.dev.with(|d| d.discovered(host, addr));
             }
         }
         Ok(())

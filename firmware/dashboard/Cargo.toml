@@ -16,6 +16,7 @@ dashboard-core = { workspace = true }
 dashboard-ui = { path = "../../crates/dashboard-ui", features = ["mcu"] }
 axs15231b = { path = "../../crates/axs15231b", features = ["esp32s3"] }
 thermostat-core = { workspace = true }
+mdns-kit = { workspace = true }
 embassy-boot-esp = { workspace = true }
 
 esp-hal = { workspace = true, features = ["esp32s3", "log-04", "unstable"] }

@@ -9,16 +9,11 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 use core::fmt::Write as _;
 use edge_mdns::buf::VecBufAccess;
 use edge_mdns::domain::base::Ttl;
-use edge_mdns::domain::rdata::AllRecordData;
 use edge_mdns::host::{Host, Service, ServiceAnswers};
 use edge_mdns::io::{self, IPV4_DEFAULT_SOCKET};
-
-use edge_mdns::domain::base::Question;
-use edge_mdns::domain::base::iana::{Class, Rtype};
 use edge_mdns::{
-    HostAnswer, HostAnswers, HostAnswersMdnsHandler, HostQuestion, HostQuestions, MdnsError,
-    NameSlice, NoHandler, NoHostAnswers, PeerAnswer, PeerAnswers, PeerAnswersMdnsHandler,
-    RecordDataChain,
+    HostAnswersMdnsHandler, HostQuestions, MdnsError, NoHandler, NoHostAnswers, PeerAnswer,
+    PeerAnswers, PeerAnswersMdnsHandler,
 };
 use edge_nal::UdpSplit;
 use edge_nal_embassy::{Udp, UdpBuffers};
@@ -30,6 +25,7 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_hal::rng::Rng;
 use heapless::String;
 use heapless::Vec;
+use mdns_kit::{AddressQuery, Seen, ThermostatQuery, WithoutAddress};
 
 use crate::device::{Handle, VERSION};
 
@@ -38,23 +34,6 @@ const ADDRESS_POLL: Duration = Duration::from_secs(2);
 
 fn current_ip(stack: Stack<'_>) -> Option<Ipv4Addr> {
     stack.config_v4().map(|c| c.address.address())
-}
-
-/// edge-mdns' `ServiceAnswers` also emit the host's address records; drop them
-/// so the address is announced once, by the `Host` entry.
-struct WithoutAddress<T>(T);
-
-impl<T: HostAnswers> HostAnswers for WithoutAddress<T> {
-    fn visit<F, E>(&self, mut f: F) -> Result<(), E>
-    where
-        F: FnMut(HostAnswer) -> Result<(), E>,
-        E: From<MdnsError>,
-    {
-        self.0.visit(|answer| match answer.data() {
-            RecordDataChain::Next(AllRecordData::A(_) | AllRecordData::Aaaa(_)) => Ok(()),
-            _ => f(answer),
-        })
-    }
 }
 
 const BROWSE_EVERY: Duration = Duration::from_secs(60);
@@ -75,51 +54,6 @@ pub struct Lookup {
     pub addr: Option<([u8; 4], Instant)>,
 }
 
-/// A question for `<name>.local`.
-struct AddressQuery<'a>(&'a str);
-
-impl HostQuestions for AddressQuery<'_> {
-    fn visit<F, E>(&self, mut f: F) -> Result<(), E>
-    where
-        F: FnMut(HostQuestion) -> Result<(), E>,
-        E: From<MdnsError>,
-    {
-        f(Question::new(
-            NameSlice::new(&[self.0, "local"]),
-            Rtype::A,
-            Class::IN,
-        ))
-    }
-}
-
-/// PTR question for `_thermostat._tcp.local`.
-struct ThermostatQuery;
-
-impl HostQuestions for ThermostatQuery {
-    fn visit<F, E>(&self, mut f: F) -> Result<(), E>
-    where
-        F: FnMut(HostQuestion) -> Result<(), E>,
-        E: From<MdnsError>,
-    {
-        f(Question::new(
-            NameSlice::new(&["_thermostat", "_tcp", "local"]),
-            Rtype::PTR,
-            Class::IN,
-        ))
-    }
-}
-
-type Text = String<64>;
-
-fn name_of(n: impl core::fmt::Display) -> Text {
-    let mut s = Text::new();
-    let _ = write!(s, "{n}");
-    while s.ends_with('.') {
-        s.pop();
-    }
-    s
-}
-
 /// Collects `_thermostat._tcp` answers and records zones of our heater group.
 struct Discovery {
     dev: Handle,
@@ -133,67 +67,29 @@ impl PeerAnswers for Discovery {
         T: IntoIterator<Item = Result<PeerAnswer<'a>, MdnsError>> + Clone + 'a,
         A: IntoIterator<Item = Result<PeerAnswer<'a>, MdnsError>> + Clone + 'a,
     {
+        let seen = Seen::collect(answers, additional, "heater");
         // The home server's address, whoever asked (any A record for `<name>.local`).
-        let now_instant = Instant::now();
-        for rec in answers
-            .clone()
-            .into_iter()
-            .chain(additional.clone())
-            .flatten()
-        {
-            if let AllRecordData::A(a) = rec.data() {
-                let owner = name_of(rec.owner());
-                self.dev.with(|d| {
-                    let l = &mut d.server_lookup;
-                    let ours = owner
-                        .strip_suffix(".local")
-                        .is_some_and(|n| !l.name.is_empty() && n.eq_ignore_ascii_case(&l.name));
-                    if ours {
-                        l.addr = Some((a.addr().octets(), now_instant));
-                    }
-                });
+        let now = Instant::now();
+        self.dev.with(|d| {
+            let l = &mut d.server_lookup;
+            if !l.name.is_empty() {
+                let mut host = heapless::String::<70>::new();
+                let _ = write!(host, "{}.local", l.name);
+                if let Some(addr) = seen.address_of(&host) {
+                    l.addr = Some((addr, now));
+                }
             }
-        }
+        });
         if self.heater.is_empty() {
             return Ok(());
         }
-        let mut srv: Vec<(Text, Text, u16), 4> = Vec::new(); // instance -> target, port
-        let mut grouped: Vec<Text, 4> = Vec::new(); // instances with our heater id
-        let mut addrs: Vec<(Text, [u8; 4]), 4> = Vec::new(); // host -> address
-        for rec in answers.into_iter().chain(additional).flatten() {
-            let owner = name_of(rec.owner());
-            match rec.data() {
-                AllRecordData::Srv(r) => {
-                    let _ = srv.push((owner, name_of(r.target()), r.port()));
-                }
-                AllRecordData::Txt(t) => {
-                    let ours = t.iter().any(|kv| {
-                        kv.strip_prefix(b"heater=")
-                            .is_some_and(|v| v == self.heater.as_bytes())
-                    });
-                    if ours {
-                        let _ = grouped.push(owner);
-                    }
-                }
-                AllRecordData::A(a) => {
-                    let _ = addrs.push((owner, a.addr().octets()));
-                }
-                _ => {}
-            }
-        }
-        let now = Instant::now().as_millis();
-        for (instance, target, port) in &srv {
-            let Some(zone) = instance.strip_suffix("._thermostat._tcp.local") else {
-                continue;
-            };
-            if zone.eq_ignore_ascii_case(&self.own)
-                || !grouped.iter().any(|g| g.eq_ignore_ascii_case(instance))
-            {
-                continue;
-            }
-            if let Some((_, addr)) = addrs.iter().find(|(h, _)| h.eq_ignore_ascii_case(target)) {
+        // Zones of our heater group (TXT `heater=<our id>`), other than this one.
+        let now_ms = now.as_millis();
+        for (zone, instance, addr) in seen.thermostats() {
+            let ours = seen.txt_of(&instance.name) == Some(self.heater.as_str());
+            if ours && !zone.eq_ignore_ascii_case(&self.own) {
                 self.dev
-                    .with(|d| d.group.discovered(zone, *addr, *port, now));
+                    .with(|d| d.group.discovered(zone, addr, instance.port, now_ms));
             }
         }
         Ok(())

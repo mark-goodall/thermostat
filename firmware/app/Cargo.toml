@@ -25,6 +25,7 @@ board-dual = []
 
 [dependencies]
 thermostat-core = { workspace = true }
+mdns-kit = { workspace = true }
 embassy-boot-esp = { workspace = true }
 esp-openeth = { workspace = true, optional = true }
 

@@ -374,7 +374,7 @@ pub async fn handle<S: Read + Write, P: Platform>(
                         write!(
                             w,
                             "{{\"ok\":true,\"version\":\"{}\",\"reboot\":{}}}",
-                            Escape(&version),
+                            http::Json(&version),
                             reboot
                         )
                     })
@@ -1624,16 +1624,7 @@ fn zone_snapshot<P: Platform>(p: &mut P, now: u64) -> ZoneSnapshot {
 }
 
 fn json_str(w: &mut BufWriter<'_>, s: &str) -> core::fmt::Result {
-    w.write_char('"')?;
-    for c in s.chars() {
-        match c {
-            '"' => w.write_str("\\\"")?,
-            '\\' => w.write_str("\\\\")?,
-            c if c.is_control() => {}
-            c => w.write_char(c)?,
-        }
-    }
-    w.write_char('"')
+    write!(w, "\"{}\"", http::Json(s))
 }
 
 fn zone_json(

@@ -51,6 +51,75 @@ pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Parse `YYYY-MM-DDTHH:MM[:SS[.fff]]` followed by `Z` or `±HH[:]MM` into Unix seconds and the
+/// UTC offset in seconds (east positive). A space may stand for the `T`; the offset is required.
+pub fn parse_rfc3339(s: &str) -> Option<(i64, i32)> {
+    let b = s.as_bytes();
+    let num = |r: core::ops::Range<usize>| -> Option<u32> {
+        let t = b.get(r)?;
+        t.iter().all(u8::is_ascii_digit).then_some(())?;
+        core::str::from_utf8(t).ok()?.parse().ok()
+    };
+    let year = num(0..4)? as i32;
+    let month = num(5..7)?;
+    let day = num(8..10)?;
+    if b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || !matches!(b.get(10), Some(b'T' | b't' | b' '))
+    {
+        return None;
+    }
+    let hour = num(11..13)?;
+    let minute = num(14..16)?;
+    if b.get(13) != Some(&b':') {
+        return None;
+    }
+    let mut i = 16;
+    let mut second = 0;
+    if b.get(i) == Some(&b':') {
+        second = num(17..19)?;
+        i = 19;
+        if b.get(i) == Some(&b'.') {
+            i += 1;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+    }
+    let offset_s: i32 = match b.get(i)? {
+        b'Z' | b'z' if i + 1 == b.len() => 0,
+        &sign @ (b'+' | b'-') => {
+            let oh = num(i + 1..i + 3)? as i32;
+            let om = match b.len() - i {
+                6 if b[i + 3] == b':' => num(i + 4..i + 6)?,
+                5 => num(i + 3..i + 5)?,
+                3 => 0,
+                _ => return None,
+            } as i32;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let o = oh * 3600 + om * 60;
+            if sign == b'-' { -o } else { o }
+        }
+        _ => return None,
+    };
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in = [31, 28 + leap as u32, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in[month as usize - 1]
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let local = days * 86_400 + (hour * 3600 + minute * 60 + second) as i64;
+    Some((local - offset_s as i64, offset_s))
+}
+
 /// Civil date for days since 1970-01-01.
 pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let z = z + 719_468;

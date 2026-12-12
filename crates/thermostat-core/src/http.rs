@@ -187,6 +187,24 @@ impl fmt::Display for Escape<'_> {
     }
 }
 
+/// JSON string escaping (the contents, without the quotes) for untrusted text: `"`, `\` and
+/// control characters (as `\u00XX`).
+pub struct Json<'a>(pub &'a str);
+
+impl fmt::Display for Json<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in self.0.chars() {
+            match c {
+                '"' => f.write_str("\\\"")?,
+                '\\' => f.write_str("\\\\")?,
+                c if (c as u32) < 0x20 => write!(f, "\\u{:04x}", c as u32)?,
+                c => fmt::Write::write_char(f, c)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Fixed buffer implementing `fmt::Write`; output past the end is dropped and
 /// flagged.
 pub struct BufWriter<'a> {
@@ -228,6 +246,43 @@ impl fmt::Write for BufWriter<'_> {
 
 pub async fn write_all<W: Write>(w: &mut W, data: &[u8]) -> Result<(), HttpError> {
     w.write_all(data).await.map_err(|_| HttpError::Io)
+}
+
+/// What went wrong in an [`exchange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExchangeError {
+    /// The connection failed while the request was going out.
+    Send,
+    /// It failed before the reply was complete.
+    Receive,
+    /// The reply didn't fit `reply`.
+    TooLong,
+}
+
+/// A client's request and reply on a connected socket: send `parts` in turn, then read until the
+/// server closes (requests ask for `Connection: close`). Returns the reply's length in `reply`;
+/// [`crate::remote::parse_reply`] splits it. Timeouts are the caller's (the socket's, or a
+/// `with_timeout` around this).
+pub async fn exchange<S: Read + Write>(
+    sock: &mut S,
+    parts: &[&[u8]],
+    reply: &mut [u8],
+) -> Result<usize, ExchangeError> {
+    for p in parts {
+        sock.write_all(p).await.map_err(|_| ExchangeError::Send)?;
+    }
+    sock.flush().await.map_err(|_| ExchangeError::Send)?;
+    let mut n = 0;
+    loop {
+        if n == reply.len() {
+            return Err(ExchangeError::TooLong);
+        }
+        match sock.read(&mut reply[n..]).await {
+            Ok(0) => return Ok(n),
+            Ok(k) => n += k,
+            Err(_) => return Err(ExchangeError::Receive),
+        }
+    }
 }
 
 /// Parse a decimal like "20.5" into tenths (205).
@@ -305,5 +360,12 @@ mod tests {
             std::format!("{}", Escape("<a href=\"x\">&'")),
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
         );
+    }
+
+    #[test]
+    fn json_escape() {
+        // Quotes, backslashes and control characters escaped; the rest (HTML included) as it is.
+        let s = std::format!("\"{}\"", Json("a\"b\\c\nd\u{1}<é>"));
+        assert_eq!(s, r#""a\"b\\c\u000ad\u0001<é>""#);
     }
 }

@@ -156,88 +156,9 @@ pub fn valid_key(k: &str) -> bool {
     !k.is_empty() && k.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Parse `YYYY-MM-DDTHH:MM[:SS[.fff]]` followed by `Z` or `±HH[:]MM` into
-/// Unix seconds. A space may stand for the `T`; the offset is required.
+/// [`crate::clock::parse_rfc3339`], Unix seconds only.
 pub fn parse_iso8601(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    let num = |r: core::ops::Range<usize>| -> Option<u32> {
-        let t = b.get(r)?;
-        t.iter().all(u8::is_ascii_digit).then_some(())?;
-        core::str::from_utf8(t).ok()?.parse().ok()
-    };
-    let year = num(0..4)? as i32;
-    let month = num(5..7)?;
-    let day = num(8..10)?;
-    if b.get(4) != Some(&b'-')
-        || b.get(7) != Some(&b'-')
-        || !matches!(b.get(10), Some(b'T' | b't' | b' '))
-    {
-        return None;
-    }
-    let hour = num(11..13)?;
-    let minute = num(14..16)?;
-    if b.get(13) != Some(&b':') {
-        return None;
-    }
-    let mut i = 16;
-    let mut second = 0;
-    if b.get(i) == Some(&b':') {
-        second = num(17..19)?;
-        i = 19;
-        if b.get(i) == Some(&b'.') {
-            i += 1;
-            while b.get(i).is_some_and(u8::is_ascii_digit) {
-                i += 1;
-            }
-        }
-    }
-    let offset_s: i64 = match b.get(i)? {
-        b'Z' | b'z' if i + 1 == b.len() => 0,
-        &sign @ (b'+' | b'-') => {
-            let oh = num(i + 1..i + 3)? as i64;
-            let om = match b.len() - i {
-                6 if b[i + 3] == b':' => num(i + 4..i + 6)?,
-                5 => num(i + 3..i + 5)?,
-                3 => 0,
-                _ => return None,
-            } as i64;
-            if oh > 23 || om > 59 {
-                return None;
-            }
-            let o = oh * 3600 + om * 60;
-            if sign == b'-' { -o } else { o }
-        }
-        _ => return None,
-    };
-    let days_in = [
-        31,
-        28 + leap(year) as u32,
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in[month as usize - 1]
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-    let days = crate::clock::days_from_civil(year, month, day);
-    Some(days * 86_400 + (hour * 3600 + minute * 60 + second) as i64 - offset_s)
-}
-
-fn leap(y: i32) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    crate::clock::parse_rfc3339(s).map(|(t, _)| t)
 }
 
 /// A minimal JSON reader, enough for an array of flat objects.
@@ -450,15 +371,7 @@ pub fn publish_json(
 }
 
 fn json_escape(w: &mut impl Write, s: &str) -> fmt::Result {
-    for c in s.chars() {
-        match c {
-            '"' => w.write_str("\\\"")?,
-            '\\' => w.write_str("\\\\")?,
-            c if (c as u32) < 0x20 => write!(w, "\\u{:04x}", c as u32)?,
-            c => w.write_char(c)?,
-        }
-    }
-    Ok(())
+    write!(w, "{}", crate::http::Json(s))
 }
 
 /// The request head for the server (HTTP/1.0, so the reply is never chunked).
