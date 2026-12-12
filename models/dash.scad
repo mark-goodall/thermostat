@@ -12,7 +12,7 @@ horizontal_edge=2;
 vertical_edge=4;
 clearance = 20;
 
-depth=52;
+depth=42;
 angle_deg=10;
 
 $fn=24;
@@ -54,7 +54,7 @@ module roundedcube(size = [1, 1, 1], center = false, radius = 0.5, apply_to = "a
 						) {
 							sphere(r = radius);
 						} else {
-							rotate =
+							rotate = 
 								(apply_to == "xmin" || apply_to == "xmax" || apply_to == "x") ? [0, 90, 0] : (
 								(apply_to == "ymin" || apply_to == "ymax" || apply_to == "y") ? [90, 90, 0] :
 								[0, 0, 0]
@@ -74,54 +74,66 @@ module boxy() {
         roundedcube([width, height, depth], radius=2, apply_to="zmin");
 
         // Cut out a wedge to angle upwards
-        translate([0, -height+6, 0]) {
+        translate([0, -height+4, 0]) {
             rotate([angle_deg, 0, 0]) {
               translate([-width,0, -depth]) {
               cube([width*3, height, 3*depth]);
               }
             }
         }
-
+        
         // Hole for usb
-        translate([80, 20, 0]) {
-            cylinder(r=10, h=20);
+        translate([77, 32, 0]) {
+            cylinder(r=12, h=20);
         }
-
+        
         // Cut for the main body of the display
         translate([vertical_edge, horizontal_edge, depth-clearance]) {
             difference() {
                 cube([width - vertical_edge*2, height-horizontal_edge*2, clearance+0.01]);
-
-                translate([-vertical_edge, -horizontal_edge, 13.7]) {
+                
+                translate([-vertical_edge, -horizontal_edge, 0]) {
                     translate([riser_offset, riser_offset, 0]) {
-                        cylinder(r = screw_clearance, h = riser_bite);
+                        cylinder(r = screw_clearance+1, h = clearance - riser_height);
                     }
                     translate([width - riser_offset, height - riser_offset, 0]) {
-                        cylinder(r = screw_clearance, h = riser_bite);
+                        cylinder(r = screw_clearance+1, h = clearance - riser_height);
                     }
                     translate([riser_offset, height - riser_offset, 0]) {
-                        cylinder(r = screw_clearance, h = riser_bite);
+                        cylinder(r = screw_clearance+1, h = clearance - riser_height);
                     }
                     translate([width - riser_offset, riser_offset, 0]) {
-                        cylinder(r = screw_clearance, h = riser_bite);
+                        cylinder(r = screw_clearance+1, h = clearance - riser_height);
                     }
                 }
-
+                
             }
         }
-
+        
         // Cut out for sd card slot
         translate([sd_slot_start, -0.01, depth-sd_slot_height]) {
             cube([sd_slot_end - sd_slot_start, 10, sd_slot_height+0.01]);
         }
-
-        translate([vertical_edge, horizontal_edge+8, 3]) {
-            cube([width - vertical_edge*2, height-horizontal_edge*2-10, clearance+0.01 + 10]);
+        
+        translate([vertical_edge, horizontal_edge+8, 2]) {
+            difference() {
+                cube([width - vertical_edge*2, height-horizontal_edge*2-10, clearance+0.01 + 10]);
+                
+                translate([-vertical_edge, -(horizontal_edge+8), -3]) {
+                    
+                    translate([width - riser_offset, height - riser_offset, 0]) {
+                        cylinder(r = screw_clearance+1, h = clearance - riser_height+200);
+                    }
+                    translate([riser_offset, height - riser_offset, 0]) {
+                        cylinder(r = screw_clearance+1, h = clearance - riser_height+200);
+                    }
+                }
+            }
         }
-
+        
         translate([riser_offset, riser_offset, 0]) {
             // Cut for the screw holes (all the way through)
-            cylinder(r = 1, h=depth+0.01);
+            cylinder(r = 1.2, h=depth+0.01);
             // Space for the riser
             translate([0,0,depth-riser_height]) {
                 cylinder(r = riser_radius, h=riser_height+0.01);
@@ -130,21 +142,21 @@ module boxy() {
             cylinder(r = screw_clearance, h = depth - riser_height - riser_bite);
         }
         translate([width - riser_offset, height - riser_offset, 0]) {
-            cylinder(r = 1, h=depth+0.01);
+            cylinder(r = 1.2, h=depth+0.01);
             translate([0,0,depth-riser_height]) {
                 cylinder(r = riser_radius, h=riser_height+0.01);
             }
             cylinder(r = screw_clearance, h = depth - riser_height - riser_bite);
         }
         translate([riser_offset, height - riser_offset, 0]) {
-            cylinder(r = 1, h=depth+0.01);
+            cylinder(r = 1.2, h=depth+0.01);
             translate([0,0,depth-riser_height]) {
                 cylinder(r = riser_radius, h=riser_height+0.01);
             }
             cylinder(r = screw_clearance, h = depth - riser_height - riser_bite);
         }
         translate([width - riser_offset, riser_offset, 0]) {
-            cylinder(r = 1, h=depth+0.01);
+            cylinder(r = 1.2, h=depth+0.01);
             translate([0,0,depth-riser_height]) {
                 cylinder(r = riser_radius, h=riser_height+0.01);
             }
