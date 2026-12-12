@@ -54,7 +54,7 @@ module roundedcube(size = [1, 1, 1], center = false, radius = 0.5, apply_to = "a
 						) {
 							sphere(r = radius);
 						} else {
-							rotate = 
+							rotate =
 								(apply_to == "xmin" || apply_to == "xmax" || apply_to == "x") ? [0, 90, 0] : (
 								(apply_to == "ymin" || apply_to == "ymax" || apply_to == "y") ? [90, 90, 0] :
 								[0, 0, 0]
@@ -81,17 +81,17 @@ module boxy() {
               }
             }
         }
-        
+
         // Hole for usb
         translate([77, 32, 0]) {
             cylinder(r=12, h=20);
         }
-        
+
         // Cut for the main body of the display
         translate([vertical_edge, horizontal_edge, depth-clearance]) {
             difference() {
                 cube([width - vertical_edge*2, height-horizontal_edge*2, clearance+0.01]);
-                
+
                 translate([-vertical_edge, -horizontal_edge, 0]) {
                     translate([riser_offset, riser_offset, 0]) {
                         cylinder(r = screw_clearance+1, h = clearance - riser_height);
@@ -106,21 +106,21 @@ module boxy() {
                         cylinder(r = screw_clearance+1, h = clearance - riser_height);
                     }
                 }
-                
+
             }
         }
-        
+
         // Cut out for sd card slot
         translate([sd_slot_start, -0.01, depth-sd_slot_height]) {
             cube([sd_slot_end - sd_slot_start, 10, sd_slot_height+0.01]);
         }
-        
+
         translate([vertical_edge, horizontal_edge+8, 2]) {
             difference() {
                 cube([width - vertical_edge*2, height-horizontal_edge*2-10, clearance+0.01 + 10]);
-                
+
                 translate([-vertical_edge, -(horizontal_edge+8), -3]) {
-                    
+
                     translate([width - riser_offset, height - riser_offset, 0]) {
                         cylinder(r = screw_clearance+1, h = clearance - riser_height+200);
                     }
@@ -130,7 +130,7 @@ module boxy() {
                 }
             }
         }
-        
+
         translate([riser_offset, riser_offset, 0]) {
             // Cut for the screw holes (all the way through)
             cylinder(r = 1.2, h=depth+0.01);
