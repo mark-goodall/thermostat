@@ -22,7 +22,9 @@ embassy-boot-esp = { workspace = true }
 esp-hal = { workspace = true, features = ["esp32s3", "log-04", "unstable"] }
 esp-rtos = { workspace = true, features = ["embassy", "esp-alloc", "esp32s3", "log-04", "esp-radio"] }
 esp-radio = { workspace = true, features = ["esp-alloc", "esp32s3", "log-04", "unstable", "wifi"] }
-esp-alloc = { workspace = true, features = ["esp32s3", "internal-heap-stats"] }
+# Without its global allocator: main.rs has its own, PSRAM first. `compat` provides the C
+# `malloc` the WiFi driver uses.
+esp-alloc = { version = "0.11", default-features = false, features = ["compat", "esp32s3", "internal-heap-stats"] }
 esp-println = { workspace = true, features = ["esp32s3", "log-04"] }
 esp-storage = { workspace = true, features = ["esp32s3", "embedded-storage"] }
 

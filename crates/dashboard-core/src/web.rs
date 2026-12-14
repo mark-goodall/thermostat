@@ -86,6 +86,8 @@ pub struct DeviceStatus {
     pub plot_readings: usize,
     /// The backlight now, in percent; 0 while the screen is off.
     pub backlight: u8,
+    /// Internal RAM, a JSON object the firmware writes (`memory` in `/api/status`); empty for none.
+    pub memory: String<512>,
 }
 
 /// What the web UI needs from the device.
@@ -1072,9 +1074,13 @@ fn status_json(
         st.touch_errors
     )?;
     match st.last_touch {
-        Some((x, y)) => write!(w, "[{x},{y}]}}}}"),
-        None => w.write_str("null}}"),
+        Some((x, y)) => write!(w, "[{x},{y}]}}")?,
+        None => w.write_str("null}")?,
     }
+    if !st.memory.is_empty() {
+        write!(w, ",\"memory\":{}", st.memory)?;
+    }
+    w.write_char('}')
 }
 
 /// Where a status request goes: resolved from the `thermostat` setting and mDNS discoveries.
@@ -1651,6 +1657,12 @@ mod tests {
 \"publisher\":\"thermostat\",\"heap_free\":0,\
 \"sd\":\"SDHC 31.9 GB, 3 readings logged\",\"plot_readings\":0,\"backlight\":40,\"touch\":{\"interrupts\":0,\"reads\":0,\"events\":0,\"errors\":0,\"last\":null}}"
         );
+        // The firmware's internal-RAM figures go in as given, last.
+        p.status.memory = String::try_from("{\"internal_free\":53504}").unwrap();
+        let out = run(&mut p, "GET /api/status HTTP/1.1\r\n\r\n");
+        let body = out.split("\r\n\r\n").nth(1).unwrap();
+        assert!(body.ends_with(",\"last\":null},\"memory\":{\"internal_free\":53504}}"));
+        p.status.memory.clear();
         let page = run(&mut p, &std::format!("GET /status HTTP/1.1\r\n{BASIC}\r\n"));
         assert!(page.contains("<td>SD card</td><td>SDHC 31.9 GB, 3 readings logged</td>"));
         assert!(page.contains("<td>Screen</td><td>on, 40 %</td>"));

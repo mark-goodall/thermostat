@@ -382,6 +382,7 @@ impl Platform for Handle {
             sd: d.sd.clone(),
             plot_readings: d.history.len(),
             backlight: crate::screen::BACKLIGHT.load(core::sync::atomic::Ordering::Relaxed),
+            memory: crate::memory::json(),
         })
     }
 

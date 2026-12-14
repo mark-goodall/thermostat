@@ -18,6 +18,7 @@ mod clock;
 mod device;
 mod fetch;
 mod mdns;
+mod memory;
 mod net;
 mod screen;
 mod sd;
@@ -59,6 +60,32 @@ const FRAME: Duration = Duration::from_millis(20);
 /// Its longest sleep otherwise: it still feeds the watchdog and follows the screen schedule.
 const IDLE_PASS: Duration = Duration::from_secs(1);
 
+/// The Rust heap: PSRAM first, internal RAM only when PSRAM is full. With esp-alloc's own global
+/// allocator, Slint and the rest filled the 96 KB of internal RAM first and fragmented it; the WiFi
+/// driver, which must allocate its frame buffers (about 1.7 KB each) there, then found no block big
+/// enough and stopped sending and receiving for about 3 minutes at a time (measured: ~6 KB free
+/// but every 1.7 KB allocation failing for the whole outage).
+struct PsramFirst;
+
+unsafe impl core::alloc::GlobalAlloc for PsramFirst {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let heap = &esp_alloc::HEAP;
+        let p = unsafe { heap.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout) };
+        if p.is_null() {
+            unsafe { heap.alloc_caps(Default::default(), layout) }
+        } else {
+            p
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        unsafe { core::alloc::GlobalAlloc::dealloc(&esp_alloc::HEAP, ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: PsramFirst = PsramFirst;
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
@@ -66,6 +93,8 @@ async fn main(spawner: Spawner) -> ! {
     // 0.11 A; a small redraw 23-25 ms from 18-20 ms, a full one 242 ms from 113 ms (drawing into
     // the PSRAM frame is the bound); sending a frame 27 ms either way (SPI runs off APB).
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::_80MHz));
+    // Internal RAM, for the WiFi driver's buffers (C `malloc`, which takes the first region with
+    // room) and esp-rtos's tasks; Rust allocations go to PSRAM first, see [`PsramFirst`].
     esp_alloc::heap_allocator!(size: 96 * 1024);
     // Octal or quad PSRAM, detected; its whole size becomes a second heap region.
     esp_alloc::psram_allocator!(peripherals.PSRAM, esp_hal::psram);
@@ -158,6 +187,7 @@ async fn main(spawner: Spawner) -> ! {
 
     let stack = net::start(&spawner, peripherals.WIFI, dev).await;
     spawner.spawn(mdns::task(stack, dev).unwrap());
+    spawner.spawn(memory::task().unwrap());
     spawner.spawn(fetch::task(stack, dev).unwrap());
     spawner.spawn(touch_int::task(peripherals.GPIO3).unwrap());
     for _ in 0..web::TASKS {
